@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/aturzone/TONpayment/internal/auth"
 	"github.com/aturzone/TONpayment/internal/deeplink"
 	"github.com/aturzone/TONpayment/internal/idgen"
+	"github.com/aturzone/TONpayment/internal/secure"
 	"github.com/aturzone/TONpayment/internal/store"
 	"github.com/aturzone/TONpayment/internal/tenant"
 	"github.com/aturzone/TONpayment/internal/tonaddr"
@@ -307,6 +309,8 @@ func (a *api) updateGateway(w http.ResponseWriter, r *http.Request, claims auth.
 			writeError(w, http.StatusConflict, "that slug is reserved; choose another")
 		case errors.Is(err, store.ErrSlugInvalid):
 			writeError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, tenant.ErrInvalidInput):
+			writeError(w, http.StatusBadRequest, err.Error())
 		default:
 			writeError(w, http.StatusInternalServerError, "internal error")
 		}
@@ -355,7 +359,16 @@ func (a *api) createWebhook(w http.ResponseWriter, r *http.Request, claims auth.
 	if secret == "" {
 		secret = randSecret()
 	}
-	e := store.WebhookEndpoint{ID: idgen.New("whk"), GatewayID: g.ID, URL: in.URL, Secret: secret, Active: true}
+	stored := secret
+	if len(a.s.SecretKey) == 32 {
+		enc, err := secure.Seal(a.s.SecretKey, secret)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		stored = enc
+	}
+	e := store.WebhookEndpoint{ID: idgen.New("whk"), GatewayID: g.ID, URL: in.URL, Secret: stored, Active: true}
 	if err := a.s.Tenant.CreateWebhookEndpoint(r.Context(), e); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -534,10 +547,51 @@ func publicGatewayView(g store.Gateway) map[string]any {
 	return map[string]any{
 		"slug":        g.Slug,
 		"displayName": g.DisplayName,
-		"branding":    g.Branding,
+		"branding":    publicBranding(g.Branding),
 		"kind":        g.Kind,
 		"active":      g.Active,
 	}
+}
+
+// publicBranding projects the merchant's branding blob onto the fields the public
+// page understands, and only as safe values: absolute https URLs, same-origin
+// asset paths, or short text. Without this a merchant could render javascript:,
+// data: or protocol-relative links (phishing) and third-party image pixels
+// (donor tracking) on our origin.
+func publicBranding(raw map[string]any) map[string]any {
+	out := map[string]any{}
+	for _, k := range []string{"primary", "background", "successMessage", "image", "logo", "website", "telegram", "x"} {
+		v, ok := raw[k].(string)
+		if !ok {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		if v == "" || len(v) > 2048 {
+			continue
+		}
+		switch k {
+		case "image", "logo", "website", "telegram", "x":
+			if !safePublicURL(v) {
+				continue
+			}
+		default:
+			if strings.ContainsAny(v, "\x00\r\n") {
+				continue
+			}
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// safePublicURL accepts an https URL or a same-origin path (e.g. /v1/asset/...).
+// Protocol-relative (//host), data:, javascript: and plain http are rejected.
+func safePublicURL(s string) bool {
+	if strings.HasPrefix(s, "/") {
+		return !strings.HasPrefix(s, "//")
+	}
+	u, err := url.Parse(s)
+	return err == nil && u.Scheme == "https" && u.Host != ""
 }
 
 // publicLink returns a link's public view by slug, for its public page (donation

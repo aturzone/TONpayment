@@ -38,6 +38,13 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
 
+      - name: Check out the web repo (for target web/all)
+        uses: actions/checkout@v4
+        with:
+          repository: aturzone/TONpaymentWEB
+          ref: main
+          path: web-src
+
       - name: Resolve commit
         id: rev
         run: echo "sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
@@ -59,7 +66,7 @@ jobs:
         run: |
           rsync -az --delete --omit-dir-times \
             --exclude='.env' --exclude='.security/' --exclude='.claude/' --exclude='data/' \
-            --exclude='.git/' \
+            --exclude='.git/' --exclude='web-src/' \
             -e "ssh -p ${{ secrets.DEPLOY_PORT }}" \
             ./ "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:/opt/tonpayment/"
 
@@ -69,7 +76,7 @@ jobs:
           rsync -az --delete --omit-dir-times \
             --exclude='.env' --exclude='node_modules/' --exclude='.next/' --exclude='.git/' \
             -e "ssh -p ${{ secrets.DEPLOY_PORT }}" \
-            TONpaymentWEB/platform/ "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:/opt/tonpayment-web/"
+            web-src/platform/ "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:/opt/tonpayment-web/"
 
       - name: Backup, build, start and smoke-test
         run: |

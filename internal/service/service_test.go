@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -260,5 +261,60 @@ func TestExpiredBeyondGraceSkipsChainCheck(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&cv.calls); n != 1 {
 		t.Fatalf("within-grace invoice should be verified once, verifier calls=%d", n)
+	}
+}
+
+// addrVerifier records which receiving addresses were checked.
+type addrVerifier struct {
+	mu    sync.Mutex
+	calls int
+	seen  map[string]int
+}
+
+func (v *addrVerifier) Verify(inv store.Invoice) (bool, string, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.calls++
+	if v.seen == nil {
+		v.seen = map[string]int{}
+	}
+	v.seen[inv.PayTo]++
+	return false, "", nil
+}
+
+// TestPollBudgetRotatesAddresses: a tick verifies at most the configured number of
+// distinct addresses, and the next tick continues with the ones not yet served.
+func TestPollBudgetRotatesAddresses(t *testing.T) {
+	st := newMem(t)
+	v := &addrVerifier{}
+	svc := New(st, v, "", time.Hour, nil)
+	svc.SetPollBudget(2)
+	now := time.Now().UTC()
+	for i := 0; i < 4; i++ {
+		inv := store.Invoice{
+			ID:         "inv_b" + string(rune('a'+i)),
+			PayTo:      "UQaddr" + string(rune('a'+i)),
+			Memo:       "memo" + string(rune('a'+i)),
+			AmountNano: 1,
+			Status:     store.StatusPending,
+			CreatedAt:  now,
+			ExpiresAt:  now.Add(time.Hour),
+		}
+		if err := st.CreateInvoice(inv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc.CheckPending(context.Background(), 4)
+	if v.calls != 2 {
+		t.Fatalf("first tick verified %d addresses, want 2 (budget)", v.calls)
+	}
+	svc.CheckPending(context.Background(), 4)
+	if v.calls != 4 {
+		t.Fatalf("second tick should cover the next two addresses, total calls=%d", v.calls)
+	}
+	for addr, n := range v.seen {
+		if n > 1 {
+			t.Fatalf("address %s was verified %d times across two ticks; budget did not rotate", addr, n)
+		}
 	}
 }

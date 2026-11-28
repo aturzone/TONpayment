@@ -28,6 +28,9 @@ services:
       # Upstream toncenter read budget (even-paced). Free tier ~1 rps; raise to ~10
       # once TON_API_KEY is set so the poller confirms a backlog faster.
       TON_TONCENTER_RPS: ${TON_TONCENTER_RPS:-1}
+      TON_POLL_INTERVAL_SECONDS: ${TON_POLL_INTERVAL_SECONDS:-10}
+      TON_POLL_CONCURRENCY: ${TON_POLL_CONCURRENCY:-4}
+      TON_POLL_MAX_ADDRESSES: ${TON_POLL_MAX_ADDRESSES:-200}
       # Postgres pool ceiling (keep <= postgres max_connections below).
       TON_DB_MAX_CONNS: ${TON_DB_MAX_CONNS:-20}
       # Bearer token gating GET /metrics (Prometheus). Unset => /metrics disabled.

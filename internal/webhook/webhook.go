@@ -10,7 +10,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -107,6 +106,12 @@ func (s *Sender) deliverCtx(ctx context.Context, inv store.Invoice) bool {
 			return true // delivered
 		}
 		log.Printf("webhook: invoice %s attempt %d/%d failed: %v", inv.ID, attempt, s.retries, err)
+		if se, ok := err.(*statusError); ok && se.code >= 400 && se.code < 500 && se.code != http.StatusTooManyRequests {
+			// The receiver rejected the payload (4xx other than throttling): retrying
+			// the same body cannot succeed, so stop and let the merchant fix its end.
+			log.Printf("webhook: invoice %s rejected by the receiver (%d); not retrying", inv.ID, se.code)
+			return false
+		}
 		if attempt < s.retries {
 			select {
 			case <-time.After(backoff):
@@ -139,7 +144,7 @@ func (s *Sender) attempt(ctx context.Context, body []byte, sig string) error {
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body) // drain so the connection can be reused
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("status %d", resp.StatusCode)
+		return &statusError{code: resp.StatusCode}
 	}
 	return nil
 }

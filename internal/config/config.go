@@ -43,6 +43,10 @@ type Config struct {
 	PollEnabled     bool
 	PollInterval    time.Duration
 	PollConcurrency int
+	// PollMaxAddresses caps how many receiving addresses one poll tick verifies, so a
+	// backlog is worked through fairly instead of one tick trying to scan everything
+	// (and starving settlement for everyone else). 0 = unlimited.
+	PollMaxAddresses int
 
 	// Webhook (optional).
 	WebhookURL    string
@@ -138,6 +142,7 @@ func Load() *Config {
 		PollEnabled:         boolDef(os.Getenv("TON_POLL_ENABLED"), true),
 		PollInterval:        time.Duration(atoiDef(os.Getenv("TON_POLL_INTERVAL_SECONDS"), 10)) * time.Second,
 		PollConcurrency:     atoiDef(os.Getenv("TON_POLL_CONCURRENCY"), 4),
+		PollMaxAddresses:    atoiDef(os.Getenv("TON_POLL_MAX_ADDRESSES"), 200),
 		WebhookURL:          os.Getenv("TON_WEBHOOK_URL"),
 		WebhookSecret:       os.Getenv("TON_WEBHOOK_SECRET"),
 		Multitenant:         boolDef(os.Getenv("TON_MULTITENANT"), false),

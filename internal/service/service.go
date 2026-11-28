@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -48,6 +49,11 @@ type Service struct {
 	testnet           bool
 	expiryGrace       time.Duration
 	locks             keyedLocks
+	// Poll budget: at most pollMax distinct addresses are verified per tick, rotating
+	// a cursor so every address is eventually served.
+	pollMu     sync.Mutex
+	pollMax    int
+	pollCursor int
 }
 
 // SetNetwork sets whether payTo addresses must be testnet (default: mainnet).
@@ -69,6 +75,17 @@ func New(st store.Store, v wallet.Verifier, defaultPayTo string, defaultTTL time
 // checked on-chain (so a payment that landed just before expiry still settles).
 // Past the grace, expiry is final and the poller stops spending toncenter calls on
 // the invoice. 0 keeps the default 1h; a negative value disables the cutoff.
+// SetPollBudget caps the distinct addresses verified per poll tick (0 = unlimited)
+// and advances through them round-robin across ticks.
+func (s *Service) SetPollBudget(maxAddresses int) {
+	s.pollMu.Lock()
+	defer s.pollMu.Unlock()
+	if maxAddresses < 0 {
+		maxAddresses = 0
+	}
+	s.pollMax = maxAddresses
+}
+
 func (s *Service) SetExpiryGrace(d time.Duration) {
 	if d >= 0 {
 		s.expiryGrace = d
@@ -277,6 +294,7 @@ func (s *Service) CheckPending(ctx context.Context, concurrency int) {
 		}
 		byAddr[inv.PayTo] = append(byAddr[inv.PayTo], inv)
 	}
+	order = s.rotatePollOrder(order)
 	if concurrency < 1 {
 		concurrency = 1
 	}
@@ -297,6 +315,26 @@ func (s *Service) CheckPending(ctx context.Context, concurrency int) {
 		}(addr, byAddr[addr])
 	}
 	wg.Wait()
+}
+
+// rotatePollOrder bounds and rotates the per-tick address set. Without it one
+// backlog (or one merchant with hundreds of addresses) makes every tick scan the
+// same prefix and starves the queue.
+func (s *Service) rotatePollOrder(order []string) []string {
+	s.pollMu.Lock()
+	defer s.pollMu.Unlock()
+	if s.pollMax <= 0 || len(order) <= s.pollMax {
+		return order
+	}
+	sort.Strings(order) // deterministic, so the cursor advances over a stable set
+	n := len(order)
+	start := s.pollCursor % n
+	out := make([]string, 0, s.pollMax)
+	for i := 0; i < s.pollMax; i++ {
+		out = append(out, order[(start+i)%n])
+	}
+	s.pollCursor = (start + s.pollMax) % n
+	return out
 }
 
 // checkAddress verifies every invoice on one receiving address with a single

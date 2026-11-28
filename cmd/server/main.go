@@ -17,6 +17,7 @@ import (
 	"github.com/aturzone/TONpayment/internal/config"
 	"github.com/aturzone/TONpayment/internal/httpx"
 	"github.com/aturzone/TONpayment/internal/poller"
+	"github.com/aturzone/TONpayment/internal/secure"
 	"github.com/aturzone/TONpayment/internal/service"
 	"github.com/aturzone/TONpayment/internal/store"
 	"github.com/aturzone/TONpayment/internal/telegrambot"
@@ -117,6 +118,11 @@ func main() {
 	wh := globalWH
 	if cfg.Multitenant {
 		router = tenant.NewWebhookRouter(pg, globalWH)
+		if cfg.SessionSecret != "" {
+			// Webhook signing secrets are encrypted at rest with a key derived from the
+			// deployment master secret (AES-GCM, versioned format).
+			router.SetSecretKey(secure.Key(cfg.SessionSecret, "webhook-secrets"))
+		}
 		wh = router
 	}
 
@@ -147,6 +153,7 @@ func main() {
 
 	svc := service.New(st, ver, cfg.TONReceiving, cfg.DefaultTTL, wh)
 	svc.SetLimits(cfg.MaxTTL, cfg.MaxPending, cfg.MaxPendingPerAddr)
+	svc.SetPollBudget(cfg.PollMaxAddresses)
 	svc.SetNetwork(cfg.IsTestnet())
 	log.Printf("limits: maxTTL=%s maxPending=%d maxPendingPerAddress=%d (0 = unlimited); network=%s", cfg.MaxTTL, cfg.MaxPending, cfg.MaxPendingPerAddr, cfg.Network)
 
@@ -178,6 +185,7 @@ func main() {
 		svcs.Auth = auth.TenantKeyAuth{Store: pg}
 		svcs.Tenant = pg
 		svcs.TenantSvc = tenant.New(pg, cfg.IsTestnet())
+		svcs.SecretKey = secure.Key(cfg.SessionSecret, "webhook-secrets")
 		if bot != nil {
 			// Link lifecycle events (create/update/delete) → the Links topic.
 			svcs.TenantSvc.SetNotify(bot.Notifier().LinkEvent)
@@ -234,8 +242,8 @@ func main() {
 	}()
 	select {
 	case <-drained:
-	case <-time.After(5 * time.Second):
-		log.Printf("shutdown: webhook drain timed out after 5s")
+	case <-time.After(15 * time.Second):
+		log.Printf("shutdown: webhook drain timed out after 15s")
 	}
 	if pg != nil {
 		pg.Close()

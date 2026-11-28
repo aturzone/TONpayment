@@ -28,6 +28,7 @@ type Services struct {
 	Tenant        store.TenantStore  // tenant reads (scoped invoices, gateways, fee)
 	TenantSvc     *tenant.Service    // control-plane writes (gateways, keys, webhooks)
 	SessionSecret []byte             // verifies merchant session tokens
+	SecretKey     []byte             // encrypts webhook signing secrets at rest
 }
 
 type api struct {

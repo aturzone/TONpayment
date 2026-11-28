@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -54,7 +55,32 @@ var (
 	// brand name (dashboard, pay, api, ...), so a link can never shadow the app or
 	// impersonate a reserved name.
 	ErrSlugReserved = errors.New("that slug is reserved; choose another")
+	// ErrInvalidInput marks oversized/invalid display fields (the control plane turns
+	// it into a 400 instead of a 500).
+	ErrInvalidInput = errors.New("invalid input")
 )
+
+const (
+	maxDisplayNameRunes = 80
+	maxBrandingBytes    = 8 * 1024
+	maxContactBytes     = 2 * 1024
+)
+
+// validateGatewayFields bounds the free-form fields a merchant can store and the
+// public page renders. Without caps a 1MB branding blob (or a megabyte-long name)
+// would be stored and shipped to every visitor.
+func validateGatewayFields(displayName string, branding, contact map[string]any) error {
+	if len([]rune(displayName)) > maxDisplayNameRunes {
+		return fmt.Errorf("%w: displayName is too long (max %d characters)", ErrInvalidInput, maxDisplayNameRunes)
+	}
+	if b, err := json.Marshal(branding); err == nil && len(b) > maxBrandingBytes {
+		return fmt.Errorf("%w: branding is too large (max %d bytes)", ErrInvalidInput, maxBrandingBytes)
+	}
+	if b, err := json.Marshal(contact); err == nil && len(b) > maxContactBytes {
+		return fmt.Errorf("%w: contact is too large (max %d bytes)", ErrInvalidInput, maxContactBytes)
+	}
+	return nil
+}
 
 // reservedSlugs are app routes and brand/operator names a merchant may not claim.
 var reservedSlugs = map[string]struct{}{
@@ -124,6 +150,9 @@ func (s *Service) CreateGateway(ctx context.Context, in CreateGatewayInput) (sto
 	}
 	slug := NormalizeSlug(in.Slug)
 	if err := ValidateSlug(slug); err != nil {
+		return store.Gateway{}, err
+	}
+	if err := validateGatewayFields(in.DisplayName, in.Branding, in.Contact); err != nil {
 		return store.Gateway{}, err
 	}
 	// Pre-check the slug for a clean error; the unique index is the real guard and
@@ -218,15 +247,24 @@ func (s *Service) UpdateGateway(ctx context.Context, g store.Gateway, p UpdateGa
 			g.Kind = kind
 		}
 	}
+	displayName := g.DisplayName
 	if p.DisplayName != nil {
-		g.DisplayName = *p.DisplayName
+		displayName = *p.DisplayName
 	}
+	branding := g.Branding
 	if p.Branding != nil {
-		g.Branding = p.Branding
+		branding = p.Branding
 	}
+	contact := g.Contact
 	if p.Contact != nil {
-		g.Contact = p.Contact
+		contact = p.Contact
 	}
+	if err := validateGatewayFields(displayName, branding, contact); err != nil {
+		return store.Gateway{}, err
+	}
+	g.DisplayName = displayName
+	g.Branding = branding
+	g.Contact = contact
 	if p.Active != nil {
 		g.Active = *p.Active
 	}

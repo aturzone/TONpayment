@@ -45,3 +45,16 @@ func TestNormalizeSlug(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateGatewayFields(t *testing.T) {
+	if err := validateGatewayFields("Fine", map[string]any{"primary": "#0098ea"}, nil); err != nil {
+		t.Fatalf("normal fields rejected: %v", err)
+	}
+	if err := validateGatewayFields(strings.Repeat("x", 81), nil, nil); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("long display name: got %v, want ErrInvalidInput", err)
+	}
+	big := map[string]any{"blob": strings.Repeat("a", 9000)}
+	if err := validateGatewayFields("ok", big, nil); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("oversized branding: got %v, want ErrInvalidInput", err)
+	}
+}

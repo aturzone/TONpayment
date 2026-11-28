@@ -81,3 +81,25 @@ func TestCORSOnlyEchoesAllowedOrigins(t *testing.T) {
 		t.Fatalf("OPTIONS preflight code = %d, want 204", rec3.Code)
 	}
 }
+
+func TestPublicBrandingRejectsUnsafeValues(t *testing.T) {
+	raw := map[string]any{
+		"primary":        "#0098ea",
+		"image":          "https://cdn.example/logo.png",
+		"logo":           "javascript:alert(1)",
+		"website":        "//evil.example",
+		"telegram":       "http://plain.example",
+		"x":              "https://x.com/merchant",
+		"successMessage": "Thanks\nline2",
+		"unknown":        "dropped",
+	}
+	got := publicBranding(raw)
+	if got["primary"] != "#0098ea" || got["image"] != "https://cdn.example/logo.png" || got["x"] != "https://x.com/merchant" {
+		t.Fatalf("safe values dropped: %#v", got)
+	}
+	for _, k := range []string{"logo", "website", "telegram", "successMessage", "unknown"} {
+		if _, present := got[k]; present {
+			t.Fatalf("unsafe/unknown key %q must be dropped: %#v", k, got)
+		}
+	}
+}
