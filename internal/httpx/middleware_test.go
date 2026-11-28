@@ -29,8 +29,24 @@ func TestClientIPHonorsTrustProxy(t *testing.T) {
 	if got := clientIP(r, false); got != "10.0.0.1" {
 		t.Fatalf("trustProxy=false: got %q, want 10.0.0.1 (connection remote addr)", got)
 	}
-	if got := clientIP(r, true); got != "1.1.1.1" {
-		t.Fatalf("trustProxy=true: got %q, want 1.1.1.1 (first X-Forwarded-For)", got)
+	// Behind our proxy the RIGHT-most hop is the one nginx appended; the left-most
+	// is client-supplied and must never be used (it was the rate-limit bypass).
+	if got := clientIP(r, true); got != "2.2.2.2" {
+		t.Fatalf("trustProxy=true: got %q, want 2.2.2.2 (last X-Forwarded-For hop)", got)
+	}
+
+	// X-Real-IP is what our nginx overwrites with $remote_addr; it wins over XFF.
+	r.Header.Set("X-Real-IP", "3.3.3.3")
+	if got := clientIP(r, true); got != "3.3.3.3" {
+		t.Fatalf("trustProxy=true with X-Real-IP: got %q, want 3.3.3.3", got)
+	}
+
+	// Garbage in the trusted headers falls back to the socket peer, never to a
+	// client-chosen string.
+	r.Header.Set("X-Real-IP", "not-an-ip")
+	r.Header.Set("X-Forwarded-For", "also-bad")
+	if got := clientIP(r, true); got != "10.0.0.1" {
+		t.Fatalf("trustProxy=true with invalid headers: got %q, want 10.0.0.1", got)
 	}
 }
 

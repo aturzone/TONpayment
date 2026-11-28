@@ -9,14 +9,18 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/aturzone/TONpayment/internal/auth"
 	"github.com/aturzone/TONpayment/internal/config"
 	"github.com/aturzone/TONpayment/internal/httpx"
 	"github.com/aturzone/TONpayment/internal/poller"
 	"github.com/aturzone/TONpayment/internal/service"
 	"github.com/aturzone/TONpayment/internal/store"
+	"github.com/aturzone/TONpayment/internal/telegrambot"
+	"github.com/aturzone/TONpayment/internal/tenant"
 	"github.com/aturzone/TONpayment/internal/tonaddr"
 	"github.com/aturzone/TONpayment/internal/wallet"
 	"github.com/aturzone/TONpayment/internal/webhook"
@@ -32,7 +36,7 @@ func main() {
 	var st store.Store
 	var pg *store.Postgres
 	if cfg.DatabaseURL != "" {
-		p, err := store.NewPostgres(context.Background(), cfg.DatabaseURL)
+		p, err := store.NewPostgres(context.Background(), cfg.DatabaseURL, cfg.DBMaxConns)
 		if err != nil {
 			log.Fatalf("postgres init: %v", err)
 		}
@@ -46,6 +50,18 @@ func main() {
 		}
 		st = mem
 		log.Printf("store: in-memory/json dir=%s", cfg.DataDir)
+	}
+
+	// Multi-tenant mode (the hosted gateway platform) requires Postgres; apply the
+	// additive tenant schema. Single-tenant boot never touches these tables.
+	if cfg.Multitenant {
+		if pg == nil {
+			log.Fatalf("config: TON_MULTITENANT=1 requires TON_DATABASE_URL (Postgres)")
+		}
+		if err := pg.MigrateTenant(context.Background()); err != nil {
+			log.Fatalf("postgres tenant migrate: %v", err)
+		}
+		log.Printf("mode: MULTI-TENANT gateway platform")
 	}
 
 	// Validate/normalize the receiving address at the boundary. A malformed address
@@ -69,8 +85,10 @@ func main() {
 	// mock so the create -> pending -> paid flow can be exercised without real funds.
 	var ver wallet.Verifier
 	if cfg.IsProd() {
-		ver = wallet.NewTonVerifier(cfg.TONAPIBase, cfg.TONAPIKey, nil)
-		log.Printf("payments: toncenter verifier (%s)", cfg.TONAPIBase)
+		tv := wallet.NewTonVerifier(cfg.TONAPIBase, cfg.TONAPIKey, nil)
+		tv.SetRateLimit(cfg.TONCenterRPS) // pace upstream reads so a backlog can't trip 429
+		ver = tv
+		log.Printf("payments: toncenter verifier (%s, %.3g req/s budget)", cfg.TONAPIBase, cfg.TONCenterRPS)
 	} else {
 		ver = wallet.NewMockVerifier(2)
 		log.Printf("payments: MOCK verifier (dev; auto-confirms after 2 polls — NEVER used in prod)")
@@ -86,22 +104,104 @@ func main() {
 		log.Printf("WARNING: TON_WEBHOOK_URL set without TON_WEBHOOK_SECRET; deliveries are UNSIGNED (dev only)")
 	}
 	sender := webhook.New(cfg.WebhookURL, cfg.WebhookSecret, nil)
-	var wh service.Webhook
+	var globalWH service.Webhook
 	if sender != nil {
-		wh = sender
-		log.Printf("webhook: enabled -> %s", cfg.WebhookURL)
+		globalWH = sender
+		log.Printf("webhook: global sink enabled -> %s", cfg.WebhookURL)
+	}
+
+	// In multi-tenant mode, settlement webhooks fan out to each gateway's own
+	// endpoints (the router satisfies service.Webhook); the global sink, if any, is
+	// the fallback for untagged invoices.
+	var router *tenant.WebhookRouter
+	wh := globalWH
+	if cfg.Multitenant {
+		router = tenant.NewWebhookRouter(pg, globalWH)
+		wh = router
+	}
+
+	// Optional Telegram ADMIN bot (long-poll; requires Postgres). Its notifier
+	// wraps the settlement sink so every paid invoice also lands in the admin
+	// group's Payments topic — fire-and-forget on top of the real webhooks.
+	var bot *telegrambot.Bot
+	if cfg.TelegramEnabled() {
+		if pg == nil {
+			log.Fatalf("config: TON_TELEGRAM_BOT_TOKEN requires TON_DATABASE_URL (Postgres) for bot state")
+		}
+		if err := pg.MigrateTelegram(context.Background()); err != nil {
+			log.Fatalf("postgres telegram migrate: %v", err)
+		}
+		b, err := telegrambot.New(telegrambot.Config{
+			Token:        cfg.TelegramToken,
+			AdminPhones:  cfg.TelegramAdminPhones,
+			ChatID:       cfg.TelegramChatID,
+			MasterSecret: cfg.SessionSecret,
+		}, pg)
+		if err != nil {
+			log.Fatalf("telegram bot: %v", err)
+		}
+		bot = b
+		wh = &telegrambot.PaymentSink{Next: wh, Notifier: bot.Notifier(), Lookup: pg.GetGateway}
+		log.Printf("telegram: admin bot enabled (%d allow-listed phone(s))", len(cfg.TelegramAdminPhones))
 	}
 
 	svc := service.New(st, ver, cfg.TONReceiving, cfg.DefaultTTL, wh)
 	svc.SetLimits(cfg.MaxTTL, cfg.MaxPending, cfg.MaxPendingPerAddr)
 	svc.SetNetwork(cfg.IsTestnet())
 	log.Printf("limits: maxTTL=%s maxPending=%d maxPendingPerAddress=%d (0 = unlimited); network=%s", cfg.MaxTTL, cfg.MaxPending, cfg.MaxPendingPerAddr, cfg.Network)
-	srv := httpx.NewServer(httpx.Services{Cfg: cfg, Service: svc})
+
+	// Assemble HTTP services. Multi-tenant adds ton_proof sign-in, the control plane,
+	// per-merchant data-plane auth, and scoped reads; single-tenant leaves these
+	// nil (NewServer defaults to the single-key gate — exactly today's behavior).
+	svcs := httpx.Services{Cfg: cfg, Service: svc, DB: pg} // pg is nil for the in-memory store
+	if cfg.Multitenant {
+		resolver := wallet.NewPubKeyClient(cfg.TONAPIBase, cfg.TONAPIKey, nil)
+		domains := map[string]bool{}
+		for _, d := range cfg.AuthDomains {
+			domains[strings.ToLower(d)] = true
+		}
+		adminWallets := map[string]bool{}
+		for _, wstr := range cfg.AdminWallets {
+			if c, err := tonaddr.Canonical(wstr, cfg.IsTestnet()); err == nil {
+				adminWallets[c] = true
+			} else {
+				log.Printf("WARNING: ignoring invalid TON_ADMIN_WALLETS entry %q: %v", wstr, err)
+			}
+		}
+		svcs.AuthSvc = &auth.Service{
+			Store:         pg,
+			Resolve:       resolver.GetPublicKey,
+			SessionSecret: []byte(cfg.SessionSecret),
+			Domains:       domains,
+			AdminWallets:  adminWallets,
+		}
+		svcs.Auth = auth.TenantKeyAuth{Store: pg}
+		svcs.Tenant = pg
+		svcs.TenantSvc = tenant.New(pg, cfg.IsTestnet())
+		if bot != nil {
+			// Link lifecycle events (create/update/delete) → the Links topic.
+			svcs.TenantSvc.SetNotify(bot.Notifier().LinkEvent)
+		}
+		svcs.SessionSecret = []byte(cfg.SessionSecret)
+		log.Printf("auth: ton_proof sign-in (domains=%v, admins=%d)", cfg.AuthDomains, len(adminWallets))
+	}
+	srv := httpx.NewServer(svcs)
 
 	// Background poller settles/expires pending invoices so callers needn't poll.
 	pollCtx, stopPoller := context.WithCancel(context.Background())
 	if cfg.PollEnabled {
 		go poller.New(svc, cfg.PollInterval, cfg.PollConcurrency).Run(pollCtx)
+	}
+
+	// Telegram admin bot main loop (long-poll); stops with the poller context.
+	botDone := make(chan struct{})
+	if bot != nil {
+		go func() {
+			defer close(botDone)
+			bot.Run(pollCtx)
+		}()
+	} else {
+		close(botDone)
 	}
 
 	go func() {
@@ -124,7 +224,14 @@ func main() {
 	// Drain in-flight webhooks, but don't let slow/retrying deliveries block shutdown
 	// forever (no-op if webhooks are disabled).
 	drained := make(chan struct{})
-	go func() { sender.Wait(); close(drained) }()
+	go func() {
+		if router != nil {
+			router.Wait() // drain per-gateway fan-outs
+		}
+		sender.Wait()
+		<-botDone // bot loop exits with pollCtx; its notifier drains briefly
+		close(drained)
+	}()
 	select {
 	case <-drained:
 	case <-time.After(5 * time.Second):

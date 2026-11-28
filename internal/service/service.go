@@ -5,6 +5,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -45,6 +46,7 @@ type Service struct {
 	maxPendingPerAddr int // per-address cap on pending invoices; 0 = unlimited
 	webhook           Webhook
 	testnet           bool
+	expiryGrace       time.Duration
 	locks             keyedLocks
 }
 
@@ -60,7 +62,17 @@ func New(st store.Store, v wallet.Verifier, defaultPayTo string, defaultTTL time
 	if defaultTTL <= 0 {
 		defaultTTL = 15 * time.Minute
 	}
-	return &Service{st: st, verifier: v, defaultPayTo: defaultPayTo, currency: "TON", defaultTTL: defaultTTL, maxTTL: MaxTTL, webhook: wh}
+	return &Service{st: st, verifier: v, defaultPayTo: defaultPayTo, currency: "TON", defaultTTL: defaultTTL, maxTTL: MaxTTL, webhook: wh, expiryGrace: time.Hour}
+}
+
+// SetExpiryGrace configures how long past its TTL an unpaid invoice is still
+// checked on-chain (so a payment that landed just before expiry still settles).
+// Past the grace, expiry is final and the poller stops spending toncenter calls on
+// the invoice. 0 keeps the default 1h; a negative value disables the cutoff.
+func (s *Service) SetExpiryGrace(d time.Duration) {
+	if d >= 0 {
+		s.expiryGrace = d
+	}
 }
 
 // SetLimits configures resource bounds: the maximum invoice TTL, and caps on the
@@ -79,33 +91,60 @@ func (s *Service) SetLimits(maxTTL time.Duration, maxPending, maxPendingPerAddr 
 // when callers poll status concurrently. Correct for a single instance; running
 // multiple instances additionally relies on the store's atomic claim (the
 // ClaimInvoiceForSettlement / ExpireInvoice transitions) for correctness.
+//
+// Entries are reference-counted and deleted when the last holder unlocks: a lock
+// map keyed by an attacker-influenced id must not grow forever.
 type keyedLocks struct {
 	mu sync.Mutex
-	m  map[string]*sync.Mutex
+	m  map[string]*keyedLock
+}
+
+type keyedLock struct {
+	mu   sync.Mutex
+	refs int
 }
 
 func (k *keyedLocks) lock(key string) func() {
 	k.mu.Lock()
 	if k.m == nil {
-		k.m = map[string]*sync.Mutex{}
+		k.m = map[string]*keyedLock{}
 	}
 	l := k.m[key]
 	if l == nil {
-		l = &sync.Mutex{}
+		l = &keyedLock{}
 		k.m[key] = l
 	}
+	l.refs++
 	k.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		k.mu.Lock()
+		l.refs--
+		if l.refs == 0 {
+			delete(k.m, key)
+		}
+		k.mu.Unlock()
+	}
+}
+
+// pastGrace reports whether the invoice expired longer ago than the configured
+// grace. Within the grace we keep verifying (a payment may have landed just before
+// expiry); past it, expiry is final and no network read is spent on it.
+func (s *Service) pastGrace(inv store.Invoice) bool {
+	if inv.ExpiresAt.IsZero() || s.expiryGrace <= 0 {
+		return false
+	}
+	return time.Now().After(inv.ExpiresAt.Add(s.expiryGrace))
 }
 
 // CreateInvoice builds a pending invoice for amountNano (nanoTON), valid for ttl
 // (or the configured default if ttl <= 0). metadata is the caller's own opaque
-// reference and is echoed back unchanged.
+// reference and is echoed back unchanged. This is the single-tenant entry point: a
+// per-request payTo (untrusted) is validated here, otherwise the configured
+// default is used; the resulting invoice carries no merchant/gateway tag.
 func (s *Service) CreateInvoice(payTo string, amountNano int64, ttl time.Duration, metadata map[string]string) (store.Invoice, error) {
-	if amountNano <= 0 {
-		return store.Invoice{}, errors.New("amountNano must be a positive integer (nanoTON)")
-	}
 	// Resolve the receiving address: a per-request payTo wins, otherwise the
 	// configured default. The per-request value is untrusted input, so validate and
 	// canonicalize it here; the default was already validated at startup.
@@ -116,6 +155,25 @@ func (s *Service) CreateInvoice(payTo string, amountNano int64, ttl time.Duratio
 			return store.Invoice{}, fmt.Errorf("payTo: %w", err)
 		}
 		addr = norm
+	}
+	return s.create(addr, amountNano, ttl, metadata, "", "")
+}
+
+// CreateInvoiceForGateway is the multi-tenant entry point: it creates an invoice
+// paid to a gateway's receiving address and tags it with the gateway + merchant so
+// reads, webhooks and analytics can be scoped. The address was validated and
+// canonicalized at gateway creation, so it is trusted here.
+func (s *Service) CreateInvoiceForGateway(g store.Gateway, amountNano int64, ttl time.Duration, metadata map[string]string) (store.Invoice, error) {
+	return s.create(g.ReceivingAddress, amountNano, ttl, metadata, g.MerchantID, g.ID)
+}
+
+// create is the shared invoice-creation core: it validates the amount, metadata and
+// pending caps, clamps the TTL, and allocates a unique (PayTo, Memo). addr must
+// already be resolved and canonical. merchantID/gatewayID are empty in
+// single-tenant mode.
+func (s *Service) create(addr string, amountNano int64, ttl time.Duration, metadata map[string]string, merchantID, gatewayID string) (store.Invoice, error) {
+	if amountNano <= 0 {
+		return store.Invoice{}, errors.New("amountNano must be a positive integer (nanoTON)")
 	}
 	if addr == "" {
 		return store.Invoice{}, errors.New("no receiving address: provide payTo, or configure a default (TON_RECEIVING_ADDRESS)")
@@ -152,6 +210,8 @@ func (s *Service) CreateInvoice(payTo string, amountNano int64, ttl time.Duratio
 		Metadata:   metadata,
 		CreatedAt:  now,
 		ExpiresAt:  now.Add(ttl),
+		MerchantID: merchantID,
+		GatewayID:  gatewayID,
 	}
 	// Allocate a unique (PayTo, Memo). The store rejects a duplicate memo, so the
 	// uniqueness the verifier relies on is a hard guarantee, not a probability.
@@ -191,6 +251,70 @@ func validateMetadata(md map[string]string) error {
 // ListPending exposes the store's pending set for the background poller.
 func (s *Service) ListPending() []store.Invoice { return s.st.ListPending() }
 
+// CheckPending re-verifies every pending invoice for the background poller,
+// batching upstream reads by receiving address: invoices that share a PayTo (all of
+// a merchant's invoices land on its one wallet) are resolved with a single network
+// round-trip via a BatchVerifier, turning O(invoices) toncenter calls per tick into
+// O(distinct addresses). concurrency bounds how many addresses are in flight; the
+// verifier's own rate limiter caps the actual upstream QPS, so concurrency only
+// overlaps local settle work. A verifier that is not batch-capable (the dev mock)
+// is polled per invoice. ctx cancellation stops the sweep promptly.
+func (s *Service) CheckPending(ctx context.Context, concurrency int) {
+	pending := s.st.ListPending()
+	if len(pending) == 0 {
+		return
+	}
+	byAddr := map[string][]store.Invoice{}
+	order := make([]string, 0)
+	for _, inv := range pending {
+		if s.pastGrace(inv) {
+			// Nobody can settle it anymore: expire it without a toncenter read.
+			_, _ = s.expire(inv)
+			continue
+		}
+		if _, seen := byAddr[inv.PayTo]; !seen {
+			order = append(order, inv.PayTo)
+		}
+		byAddr[inv.PayTo] = append(byAddr[inv.PayTo], inv)
+	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+	for _, addr := range order {
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		case sem <- struct{}{}:
+		}
+		wg.Add(1)
+		go func(addr string, invs []store.Invoice) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			s.checkAddress(ctx, addr, invs)
+		}(addr, byAddr[addr])
+	}
+	wg.Wait()
+}
+
+// checkAddress verifies every invoice on one receiving address with a single
+// upstream read (or per-invoice if the verifier isn't batch-capable) and applies
+// each verdict.
+func (s *Service) checkAddress(ctx context.Context, addr string, invs []store.Invoice) {
+	if bv, ok := s.verifier.(wallet.BatchVerifier); ok {
+		for _, r := range bv.VerifyAddress(ctx, addr, invs) {
+			_, _ = s.apply(r.Invoice, r.Paid, r.TxHash, r.Err)
+		}
+		return
+	}
+	for _, inv := range invs {
+		paid, tx, err := s.verifier.Verify(inv)
+		_, _ = s.apply(inv, paid, tx, err)
+	}
+}
+
 // CheckStatus verifies payment on-chain (or via the mock) and settles if paid.
 // Payment takes priority over expiry: an invoice that was actually paid settles
 // even if we only notice slightly past its TTL; an unpaid invoice past its TTL
@@ -203,23 +327,35 @@ func (s *Service) CheckStatus(id string) (store.Invoice, error) {
 	if inv.Status != store.StatusPending {
 		return inv, nil // paid or expired: terminal
 	}
+	if s.pastGrace(inv) {
+		return s.expire(inv)
+	}
 
 	paid, tx, err := s.verifier.Verify(inv) // network read — outside the lock
-	if err == nil && paid {
-		// Settle atomically per invoice; re-read under the lock so a concurrent poll
-		// that already settled this invoice cannot make us settle (and webhook) twice.
+	return s.apply(inv, paid, tx, err)
+}
+
+// apply turns a verify verdict into a state transition, shared by the on-demand
+// CheckStatus path and the batched poller path so both settle identically. A paid
+// invoice settles exactly once (re-read under the per-invoice lock; the store's
+// atomic claim is the real guard); an unpaid invoice past its TTL expires;
+// otherwise it stays pending. A verifier error is treated as "not paid" — fail
+// closed.
+func (s *Service) apply(inv store.Invoice, paid bool, tx string, verr error) (store.Invoice, error) {
+	if verr == nil && paid {
+		// Re-read under the lock so a concurrent poll that already settled this invoice
+		// cannot make us settle (and webhook) twice.
 		unlock := s.locks.lock(inv.ID)
 		defer unlock()
-		inv, ok = s.st.GetInvoice(id)
+		cur, ok := s.st.GetInvoice(inv.ID)
 		if !ok {
 			return store.Invoice{}, errors.New("not found")
 		}
-		if inv.Status != store.StatusPending {
-			return inv, nil
+		if cur.Status != store.StatusPending {
+			return cur, nil
 		}
-		return s.settle(inv, tx)
+		return s.settle(cur, tx)
 	}
-
 	// Not paid (or a verifier error): expire if the TTL has passed.
 	if !inv.ExpiresAt.IsZero() && time.Now().After(inv.ExpiresAt) {
 		return s.expire(inv)

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -97,5 +98,74 @@ func TestTonVerifierFailsClosed(t *testing.T) {
 	paid, _, err := v.Verify(store.Invoice{PayTo: "x", Memo: "m", AmountNano: 1})
 	if paid || err == nil {
 		t.Fatalf("expected fail-closed (paid=false, err!=nil): paid=%v err=%v", paid, err)
+	}
+}
+
+// TestTonVerifierIgnoresBouncedTransfer: toncenter v2 does not expose a bounce flag,
+// so a refund is recognised by its shape (an out message back to the payer, no
+// comment, ~the whole value). Such a transaction must never settle an invoice.
+func TestTonVerifierIgnoresBouncedTransfer(t *testing.T) {
+	var a, payer tonaddr.Address
+	a.Hash[0] = 0x21
+	payer.Hash[0] = 0x22
+	body := fmt.Sprintf(`{"ok":true,"result":[{`+
+		`"utime":%d,"transaction_id":{"hash":"H"},`+
+		`"in_msg":{"source":%q,"destination":%q,"value":"2500000000","message":"TON-abc"},`+
+		`"out_msgs":[{"source":%q,"destination":%q,"value":"2495000000","message":""}]}]}`,
+		time.Now().Unix(), payer.String(), a.String(), a.String(), payer.String())
+	v := NewTonVerifier("x", "", clientReturning(body))
+	inv := store.Invoice{PayTo: a.String(), Memo: "TON-abc", AmountNano: 2_500_000_000, CreatedAt: time.Now()}
+	if paid, _, err := v.Verify(inv); paid || err != nil {
+		t.Fatalf("a bounced transfer must not count as paid: paid=%v err=%v", paid, err)
+	}
+}
+
+// TestTonVerifierPagesPastTheFirstWindow: a payment older than the newest 100
+// transactions must still be found by paging back with lt.
+func TestTonVerifierPagesPastTheFirstWindow(t *testing.T) {
+	var a tonaddr.Address
+	a.Hash[0] = 0x23
+	invoiceCreated := time.Now()
+	var mu sync.Mutex
+	pages := 0
+	tr := rtFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		pages++
+		page := pages
+		mu.Unlock()
+		var body string
+		if page == 1 {
+			// Full first page of non-matching traffic; the next page must be requested
+			// with the last lt from this page.
+			if got := r.URL.Query().Get("lt"); got != "" {
+				t.Errorf("page 1 must not send lt, got %q", got)
+			}
+			var b strings.Builder
+			b.WriteString(`{"ok":true,"result":[`)
+			for i := 0; i < txPageSize; i++ {
+				if i > 0 {
+					b.WriteString(",")
+				}
+				fmt.Fprintf(&b, `{"utime":%d,"transaction_id":{"lt":"%d","hash":"h%d"},"in_msg":{"value":"1","message":"OTHER"}}`, invoiceCreated.Unix(), 1000-i, i)
+			}
+			b.WriteString(`]}`)
+			body = b.String()
+		} else {
+			if got := r.URL.Query().Get("lt"); got != "901" {
+				t.Errorf("page 2 must page with lt=901, got %q", got)
+			}
+			body = fmt.Sprintf(`{"ok":true,"result":[{"utime":%d,"transaction_id":{"lt":"900","hash":"PAID"},"in_msg":{"destination":%q,"value":"2500000000","message":"TON-abc"}}]}`,
+				invoiceCreated.Unix(), a.String())
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	})
+	v := NewTonVerifier("x", "", &http.Client{Transport: tr})
+	inv := store.Invoice{PayTo: a.String(), Memo: "TON-abc", AmountNano: 2_500_000_000, CreatedAt: invoiceCreated}
+	paid, hash, err := v.Verify(inv)
+	if err != nil || !paid || hash != "PAID" {
+		t.Fatalf("payment beyond the first page must match: paid=%v hash=%q err=%v pages=%d", paid, hash, err, pages)
+	}
+	if pages != 2 {
+		t.Fatalf("expected 2 page requests, got %d", pages)
 	}
 }

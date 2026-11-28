@@ -219,3 +219,46 @@ func TestNoDoubleSettleUnderConcurrentCheckStatus(t *testing.T) {
 		t.Fatalf("webhook fired %d times under concurrency, want exactly 1", n)
 	}
 }
+
+// countingVerifier records chain reads so a test can prove an expired invoice is
+// not verified after the grace period.
+type countingVerifier struct{ calls int32 }
+
+func (c *countingVerifier) Verify(store.Invoice) (bool, string, error) {
+	atomic.AddInt32(&c.calls, 1)
+	return false, "", nil
+}
+
+func TestExpiredBeyondGraceSkipsChainCheck(t *testing.T) {
+	st := newMem(t)
+	cv := &countingVerifier{}
+	svc := New(st, cv, "UQpay", time.Hour, nil)
+	svc.SetExpiryGrace(time.Hour)
+	now := time.Now().UTC()
+	old := store.Invoice{ID: "inv_old", PayTo: "UQpay", Memo: "m-old", AmountNano: 1, Status: store.StatusPending, CreatedAt: now.Add(-3 * time.Hour), ExpiresAt: now.Add(-2 * time.Hour)}
+	if err := st.CreateInvoice(old); err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.CheckStatus(old.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != store.StatusExpired {
+		t.Fatalf("past-grace invoice should expire, got %q", got.Status)
+	}
+	if n := atomic.LoadInt32(&cv.calls); n != 0 {
+		t.Fatalf("past-grace invoice must not hit the chain, verifier calls=%d", n)
+	}
+
+	// Inside the grace the chain is still checked (a payment may have landed late).
+	recent := store.Invoice{ID: "inv_recent", PayTo: "UQpay", Memo: "m-new", AmountNano: 1, Status: store.StatusPending, CreatedAt: now.Add(-2 * time.Hour), ExpiresAt: now.Add(-10 * time.Minute)}
+	if err := st.CreateInvoice(recent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CheckStatus(recent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n := atomic.LoadInt32(&cv.calls); n != 1 {
+		t.Fatalf("within-grace invoice should be verified once, verifier calls=%d", n)
+	}
+}
