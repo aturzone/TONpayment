@@ -31,6 +31,20 @@ func newClient(token string) *client {
 
 const longPollSeconds = 25
 
+// redact removes the bot token from an error string before it can reach a log.
+// net/http wraps the request (URL included) in *url.Error, and the Bot API puts
+// the token in the URL path — an unscrubbed transport error is a bot takeover.
+func (c *client) redact(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if c.token != "" {
+		msg = strings.ReplaceAll(msg, c.token, "<redacted>")
+	}
+	return msg
+}
+
 // Update is the subset of a Telegram update the bot reads: group commands
 // (text + chat + thread + sender) and the DM auth flow (chat type, contact).
 type Update struct {
@@ -56,8 +70,9 @@ type Update struct {
 	} `json:"message"`
 }
 
-// call POSTs one Bot API method. The token appears only in the URL — it is
-// never logged and never included in an error message.
+// call POSTs one Bot API method. The token appears only in the URL, so every
+// returned error is scrubbed before it leaves this function: net/http transport
+// errors embed the request URL, and those errors are logged by the callers.
 func (c *client) call(ctx context.Context, method string, body any, out any) error {
 	payload, err := json.Marshal(body)
 	if err != nil {
@@ -66,12 +81,12 @@ func (c *client) call(ctx context.Context, method string, body any, out any) err
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		"https://api.telegram.org/bot"+c.token+"/"+method, bytes.NewReader(payload))
 	if err != nil {
-		return err
+		return fmt.Errorf("telegram %s: build request: %s", method, c.redact(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	res, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("telegram %s: transport: %w", method, err)
+		return fmt.Errorf("telegram %s: transport: %s", method, c.redact(err))
 	}
 	defer res.Body.Close()
 	var envelope struct {

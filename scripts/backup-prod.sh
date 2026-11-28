@@ -11,7 +11,7 @@ cp -a /opt/tonpayment/docker-compose.prod.yml "$DIR/engine-compose.yml"
 cp -a /opt/tonpayment/.env "$DIR/engine.env"
 cp -a /opt/tonpayment-web/docker-compose.yml "$DIR/web-compose.yml" 2>/dev/null || true
 cp -a /etc/nginx/sites-enabled/tonpayment.net "$DIR/nginx-site.conf"
-cp -a /etc/letsencrypt/live/tonpayment.net/cert.pem "$DIR/cert.pem" 2>/dev/null || true
+cp -aL /etc/letsencrypt/live/tonpayment.net/cert.pem "$DIR/cert.pem" 2>/dev/null || true
 sha256sum "$DIR"/* > "$DIR/SHA256SUMS"
 find /root/backups/tonpayment -maxdepth 1 -type d -name 'nightly-*' -mtime +14 -exec rm -rf {} +
 echo "$(date -Is) backup ok $DIR"

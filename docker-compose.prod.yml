@@ -10,6 +10,12 @@ services:
     image: tonpay-api
     container_name: tonpay-api
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
     environment:
       TON_ENV: prod
       TON_MULTITENANT: "1"
@@ -74,6 +80,12 @@ services:
     image: postgres:16-alpine
     container_name: tonpay-postgres
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
     # Our pool tops out at TON_DB_MAX_CONNS; 100 leaves ample headroom for psql/admin.
     command: ["postgres", "-c", "max_connections=100", "-c", "shared_buffers=128MB"]
     environment:
