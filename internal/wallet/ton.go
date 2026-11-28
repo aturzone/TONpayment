@@ -111,13 +111,14 @@ func (v *TonVerifier) fetchTransactions(ctx context.Context, payTo string, since
 		if lt != "" {
 			q.Set("lt", lt)
 		}
-		if v.apiKey != "" {
-			q.Set("api_key", v.apiKey)
-		}
 		u := strings.TrimRight(v.apiBase, "/") + "/getTransactions?" + q.Encode()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			return all, err
+		}
+		// Header, not query: a key in the URL ends up in proxy/access logs.
+		if v.apiKey != "" {
+			req.Header.Set("X-API-Key", v.apiKey)
 		}
 		resp, err := v.http.Do(req)
 		if err != nil {

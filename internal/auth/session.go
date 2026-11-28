@@ -16,8 +16,10 @@ type Claims struct {
 	MerchantID string `json:"sub"`
 	Wallet     string `json:"wallet"`
 	Admin      bool   `json:"admin,omitempty"`
-	IssuedAt   int64  `json:"iat"`
-	ExpiresAt  int64  `json:"exp"`
+	// SessionVersion binds the token to the merchant's current session generation.
+	SessionVersion int   `json:"ver,omitempty"`
+	IssuedAt       int64 `json:"iat"`
+	ExpiresAt      int64 `json:"exp"`
 }
 
 // SignSession returns base64url(claims) + "." + base64url(HMAC-SHA256(secret,

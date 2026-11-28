@@ -77,6 +77,12 @@ func (a *api) createInvoice(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "gateway is inactive")
 			return
 		}
+		if p.Mode == store.KeyModeTest {
+			// A test key must never mint a mainnet invoice that looks real; this
+			// deployment has no testnet invoice path, so fail closed and say so.
+			writeError(w, http.StatusBadRequest, "test-mode API keys are not enabled on this deployment; create a live key")
+			return
+		}
 		inv, err = a.s.Service.CreateInvoiceForGateway(g, in.AmountNano, ttl, in.Metadata)
 	} else {
 		inv, err = a.s.Service.CreateInvoice(in.PayTo, in.AmountNano, ttl, in.Metadata)

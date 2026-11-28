@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 )
@@ -50,14 +49,15 @@ func (c *PubKeyClient) GetPublicKey(ctx context.Context, address string) (ed2551
 		"stack":   []any{},
 	})
 	u := strings.TrimRight(c.apiBase, "/") + "/runGetMethod"
-	if c.apiKey != "" {
-		u += "?api_key=" + url.QueryEscape(c.apiKey)
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// Header, not query: a key in the URL ends up in proxy/access logs.
+	if c.apiKey != "" {
+		req.Header.Set("X-API-Key", c.apiKey)
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err

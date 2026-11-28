@@ -34,13 +34,20 @@ var ErrWalletTaken = errors.New("wallet is already registered to a donation link
 // create or on a slug change). The control plane turns it into an HTTP 409.
 var ErrSlugTaken = errors.New("gateway slug is already taken")
 
+// ErrSlugInvalid is returned for a slug that is empty, too long/short, or contains
+// characters that are not URL-safe (the control plane turns it into a 400).
+var ErrSlugInvalid = errors.New("slug must be 3-40 characters: lowercase letters, digits, dash or underscore")
+
 // Merchant is an account, identified by the wallet that proved ownership via
 // ton_proof. A merchant owns gateways and API keys.
 type Merchant struct {
-	ID        string    `json:"id"`
-	Wallet    string    `json:"wallet"` // tonaddr-normalized
-	Status    string    `json:"status"` // "active" | "suspended"
-	CreatedAt time.Time `json:"createdAt"`
+	ID     string `json:"id"`
+	Wallet string `json:"wallet"` // tonaddr-normalized
+	Status string `json:"status"` // "active" | "suspended"
+	// SessionVersion is embedded in every session token; bumping it invalidates all
+	// sessions issued before (logout everywhere, or after a compromise).
+	SessionVersion int       `json:"sessionVersion"`
+	CreatedAt      time.Time `json:"createdAt"`
 }
 
 // Merchant statuses.
@@ -138,6 +145,9 @@ type TenantStore interface {
 	GetMerchantByWallet(ctx context.Context, wallet string) (Merchant, bool, error)
 	ListMerchants(ctx context.Context, limit, offset int) ([]Merchant, error)
 	SetMerchantStatus(ctx context.Context, id, status string) error
+	// BumpSessionVersion invalidates every session token minted for the merchant so
+	// far and returns the new version (logout, or after a suspected compromise).
+	BumpSessionVersion(ctx context.Context, id string) (int, error)
 
 	// --- gateways ---
 	CreateGateway(ctx context.Context, g Gateway) error
@@ -154,6 +164,13 @@ type TenantStore interface {
 	// wallet_ownership claim for address+ownerID, so the wallet can host a new link.
 	// Historical invoices are kept (their gateway_id is a plain column, no FK).
 	DeleteGateway(ctx context.Context, id, address, ownerID string) error
+
+	// --- slug reservations ---
+	// A released slug (rename/delete) is tombstoned so a stranger cannot take over
+	// links that were already handed out. Reserved slugs are unavailable to everyone.
+	ReserveSlug(ctx context.Context, slug, gatewayID string) error
+	UnreserveSlug(ctx context.Context, slug string) error
+	IsSlugReserved(ctx context.Context, slug string) (bool, error)
 
 	// --- api keys ---
 	CreateAPIKey(ctx context.Context, k APIKey) error

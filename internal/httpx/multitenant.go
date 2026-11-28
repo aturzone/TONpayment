@@ -37,6 +37,7 @@ func (a *api) mtRoutes(mux *http.ServeMux) {
 
 	// Merchant control plane (session-authenticated).
 	mux.Handle("GET /v1/me", a.session(a.me))
+	mux.Handle("POST /v1/logout", a.session(a.logout))
 	mux.Handle("POST /v1/gateways", a.session(a.createGateway))
 	mux.Handle("GET /v1/gateways", a.session(a.listGateways))
 	mux.Handle("GET /v1/gateways/{id}", a.session(a.getGateway))
@@ -66,7 +67,7 @@ func (a *api) session(next func(http.ResponseWriter, *http.Request, auth.Claims)
 		// do this; sessions must not be a 24h bypass of the kill switch.
 		if a.s.Tenant != nil {
 			m, ok, err := a.s.Tenant.GetMerchant(r.Context(), claims.MerchantID)
-			if err != nil || !ok || m.Status != store.MerchantActive {
+			if err != nil || !ok || m.Status != store.MerchantActive || m.SessionVersion != claims.SessionVersion {
 				writeError(w, http.StatusUnauthorized, "invalid or expired session")
 				return
 			}
@@ -159,6 +160,15 @@ func authStatus(err error) int {
 
 // --- merchant control plane ---
 
+func (a *api) logout(w http.ResponseWriter, r *http.Request, claims auth.Claims) {
+	v, err := a.s.Tenant.BumpSessionVersion(r.Context(), claims.MerchantID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"loggedOut": true, "sessionVersion": v})
+}
+
 func (a *api) me(w http.ResponseWriter, r *http.Request, claims auth.Claims) {
 	m, ok, err := a.s.Tenant.GetMerchant(r.Context(), claims.MerchantID)
 	if err != nil || !ok {
@@ -222,6 +232,10 @@ func (a *api) createGateway(w http.ResponseWriter, r *http.Request, claims auth.
 			writeError(w, http.StatusConflict, "that gateway slug is taken")
 		case errors.Is(err, tenant.ErrSlugEmpty):
 			writeError(w, http.StatusBadRequest, "a gateway slug is required")
+		case errors.Is(err, tenant.ErrSlugReserved):
+			writeError(w, http.StatusConflict, "that slug is reserved; choose another")
+		case errors.Is(err, store.ErrSlugInvalid):
+			writeError(w, http.StatusBadRequest, err.Error())
 		default:
 			writeError(w, http.StatusBadRequest, err.Error())
 		}
@@ -289,6 +303,10 @@ func (a *api) updateGateway(w http.ResponseWriter, r *http.Request, claims auth.
 			writeError(w, http.StatusConflict, "that gateway slug is taken")
 		case errors.Is(err, tenant.ErrSlugEmpty):
 			writeError(w, http.StatusBadRequest, "a gateway slug is required")
+		case errors.Is(err, tenant.ErrSlugReserved):
+			writeError(w, http.StatusConflict, "that slug is reserved; choose another")
+		case errors.Is(err, store.ErrSlugInvalid):
+			writeError(w, http.StatusBadRequest, err.Error())
 		default:
 			writeError(w, http.StatusInternalServerError, "internal error")
 		}
@@ -566,7 +584,9 @@ func (a *api) donate(w http.ResponseWriter, r *http.Request) {
 		tooManyRequests(w)
 		return
 	}
-	inv, err := a.s.Service.CreateInvoiceForGateway(g, in.AmountNano, 0, in.Metadata)
+	// A donation invoice nobody pays is dead weight for the poller; five minutes is
+	// plenty for a tip and keeps a spammed link's pending set small.
+	inv, err := a.s.Service.CreateInvoiceForGateway(g, in.AmountNano, 5*time.Minute, in.Metadata)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

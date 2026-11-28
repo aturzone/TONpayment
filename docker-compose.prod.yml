@@ -50,7 +50,7 @@ services:
       TON_RATE_LIMIT_RPS: ${TON_RATE_LIMIT_RPS:-5}
       TON_RATE_LIMIT_BURST: ${TON_RATE_LIMIT_BURST:-40}
       TON_DONATE_PER_IP_PER_MIN: ${TON_DONATE_PER_IP_PER_MIN:-6}
-      TON_DONATE_PER_SLUG_PER_MIN: ${TON_DONATE_PER_SLUG_PER_MIN:-30}
+      TON_DONATE_PER_SLUG_PER_MIN: ${TON_DONATE_PER_SLUG_PER_MIN:-10}
       # How long an expired invoice is still checked on-chain (payment priority).
       TON_EXPIRY_GRACE_SECONDS: ${TON_EXPIRY_GRACE_SECONDS:-3600}
       # Keep the Go heap under the container memory limit so the GC reclaims before

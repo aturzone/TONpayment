@@ -50,7 +50,52 @@ var (
 	// here or the unique index in the store maps to the same 409.
 	ErrSlugTaken = store.ErrSlugTaken
 	ErrSlugEmpty = errors.New("a gateway slug is required")
+	// ErrSlugReserved is returned for a slug that would collide with a web route or a
+	// brand name (dashboard, pay, api, ...), so a link can never shadow the app or
+	// impersonate a reserved name.
+	ErrSlugReserved = errors.New("that slug is reserved; choose another")
 )
+
+// reservedSlugs are app routes and brand/operator names a merchant may not claim.
+var reservedSlugs = map[string]struct{}{
+	"dashboard": {}, "blog": {}, "pay": {}, "api": {}, "_next": {}, "static": {},
+	"admin": {}, "about": {}, "terms": {}, "privacy": {}, "login": {}, "logout": {},
+	"signup": {}, "signin": {}, "settings": {}, "support": {}, "help": {}, "assets": {},
+	"public": {}, "favicon.ico": {}, "robots.txt": {}, "sitemap.xml": {},
+	"manifest.webmanifest": {}, "icon.png": {}, "apple-icon.png": {},
+	"tonconnect-manifest.json": {}, "healthz": {}, "readyz": {}, "version": {},
+	"v1": {}, "www": {}, "donate": {}, "checkout": {}, "link": {}, "links": {},
+	"merchants": {}, "tonpayment": {}, "toncoffee": {}, "atur": {}, "aturzone": {},
+}
+
+// NormalizeSlug lowercases and trims a slug, turning spaces into hyphens. It does
+// NOT silently strip other characters: ValidateSlug rejects them, so a merchant
+// sees why "café/../x" is not a usable link instead of getting a surprise rename.
+func NormalizeSlug(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	return strings.ReplaceAll(s, " ", "-")
+}
+
+// ValidateSlug enforces the public link namespace: URL-safe characters only, a
+// sane length, and no reserved app/brand name.
+func ValidateSlug(slug string) error {
+	if slug == "" {
+		return ErrSlugEmpty
+	}
+	if len(slug) < 3 || len(slug) > 40 {
+		return store.ErrSlugInvalid
+	}
+	for _, r := range slug {
+		ok := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_'
+		if !ok {
+			return store.ErrSlugInvalid
+		}
+	}
+	if _, bad := reservedSlugs[slug]; bad {
+		return ErrSlugReserved
+	}
+	return nil
+}
 
 // CreateGatewayInput carries the fields for a new link (donation or payment).
 type CreateGatewayInput struct {
@@ -78,11 +123,16 @@ func (s *Service) CreateGateway(ctx context.Context, in CreateGatewayInput) (sto
 		kind = store.ProductDonation
 	}
 	slug := NormalizeSlug(in.Slug)
-	if slug == "" {
-		return store.Gateway{}, ErrSlugEmpty
+	if err := ValidateSlug(slug); err != nil {
+		return store.Gateway{}, err
 	}
 	// Pre-check the slug for a clean error; the unique index is the real guard and
-	// catches a race below.
+	// catches a race below. A tombstoned (released) slug is unavailable too.
+	if reserved, err := s.store.IsSlugReserved(ctx, slug); err != nil {
+		return store.Gateway{}, err
+	} else if reserved {
+		return store.Gateway{}, ErrSlugTaken
+	}
 	if _, ok, err := s.store.GetGatewayBySlug(ctx, slug); err != nil {
 		return store.Gateway{}, err
 	} else if ok {
@@ -129,17 +179,30 @@ type UpdateGatewayPatch struct {
 // consistent); display fields are set as given. The receiving wallet is never changed
 // here — delete and re-create to move a link to a different wallet.
 func (s *Service) UpdateGateway(ctx context.Context, g store.Gateway, p UpdateGatewayPatch) (store.Gateway, error) {
+	oldSlug := g.Slug
+	reservedOld := false
 	if p.Slug != nil {
 		slug := NormalizeSlug(*p.Slug)
-		if slug == "" {
-			return store.Gateway{}, ErrSlugEmpty
+		if err := ValidateSlug(slug); err != nil {
+			return store.Gateway{}, err
 		}
 		if slug != g.Slug {
+			if reserved, err := s.store.IsSlugReserved(ctx, slug); err != nil {
+				return store.Gateway{}, err
+			} else if reserved {
+				return store.Gateway{}, ErrSlugTaken
+			}
 			if existing, ok, err := s.store.GetGatewayBySlug(ctx, slug); err != nil {
 				return store.Gateway{}, err
 			} else if ok && existing.ID != g.ID {
 				return store.Gateway{}, ErrSlugTaken
 			}
+			// Tombstone the slug being released BEFORE the rename lands, so nobody can
+			// claim it in the gap and intercept links that were already shared.
+			if err := s.store.ReserveSlug(ctx, oldSlug, g.ID); err != nil {
+				return store.Gateway{}, err
+			}
+			reservedOld = true
 			g.Slug = slug
 		}
 	}
@@ -168,6 +231,9 @@ func (s *Service) UpdateGateway(ctx context.Context, g store.Gateway, p UpdateGa
 		g.Active = *p.Active
 	}
 	if err := s.store.UpdateGateway(ctx, g); err != nil {
+		if reservedOld {
+			_ = s.store.UnreserveSlug(ctx, oldSlug) // the rename did not happen
+		}
 		return store.Gateway{}, err // a slug race surfaces here as ErrSlugTaken
 	}
 	s.fireNotify("updated", g)
@@ -177,7 +243,13 @@ func (s *Service) UpdateGateway(ctx context.Context, g store.Gateway, p UpdateGa
 // DeleteGateway removes a link and frees its wallet, so the merchant can create a new
 // link of either kind on the same wallet.
 func (s *Service) DeleteGateway(ctx context.Context, g store.Gateway) error {
+	// Tombstone the slug first: after the link is gone its URL must not be claimable
+	// by someone else and silently redirect its payers.
+	if err := s.store.ReserveSlug(ctx, g.Slug, g.ID); err != nil {
+		return err
+	}
 	if err := s.store.DeleteGateway(ctx, g.ID, g.ReceivingAddress, g.MerchantID); err != nil {
+		_ = s.store.UnreserveSlug(ctx, g.Slug)
 		return err
 	}
 	s.fireNotify("deleted", g)
@@ -230,20 +302,4 @@ func keyPrefix(raw string) string {
 		return raw[:16]
 	}
 	return raw
-}
-
-// NormalizeSlug lowercases and keeps only url-safe characters for a public gateway
-// slug (spaces become hyphens).
-func NormalizeSlug(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	out := make([]rune, 0, len(s))
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_':
-			out = append(out, r)
-		case r == ' ':
-			out = append(out, '-')
-		}
-	}
-	return string(out)
 }

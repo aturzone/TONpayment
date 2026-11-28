@@ -151,7 +151,7 @@ func Load() *Config {
 		RateLimitRPS:        floatDef(os.Getenv("TON_RATE_LIMIT_RPS"), 5),
 		RateLimitBurst:      floatDef(os.Getenv("TON_RATE_LIMIT_BURST"), 40),
 		DonatePerIPPerMin:   atoiDef(os.Getenv("TON_DONATE_PER_IP_PER_MIN"), 6),
-		DonatePerSlugPerMin: atoiDef(os.Getenv("TON_DONATE_PER_SLUG_PER_MIN"), 30),
+		DonatePerSlugPerMin: atoiDef(os.Getenv("TON_DONATE_PER_SLUG_PER_MIN"), 10),
 		ExpiryGrace:         time.Duration(atoiDef(os.Getenv("TON_EXPIRY_GRACE_SECONDS"), 3600)) * time.Second,
 		Version:             getenv("TON_VERSION", "dev"),
 	}

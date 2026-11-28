@@ -151,7 +151,16 @@ CREATE TABLE IF NOT EXISTS merchants (
   status     text NOT NULL DEFAULT 'active',
   created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE merchants ADD COLUMN IF NOT EXISTS session_version integer NOT NULL DEFAULT 0;
 CREATE UNIQUE INDEX IF NOT EXISTS merchants_wallet ON merchants(wallet);
+
+-- Released slugs are tombstoned: renaming or deleting a link must not let a
+-- stranger take over URLs that were already shared with payers.
+CREATE TABLE IF NOT EXISTS slug_reservations (
+  slug       text PRIMARY KEY,
+  gateway_id text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
 
 CREATE TABLE IF NOT EXISTS gateways (
   id                text PRIMARY KEY,

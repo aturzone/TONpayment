@@ -392,3 +392,66 @@ func TestSuspendedMerchantLosesControlPlane(t *testing.T) {
 		t.Fatalf("suspended merchant /me: code=%d, want 401", rec.Code)
 	}
 }
+
+// TestLogoutInvalidatesSessions: bumping the session version must invalidate every
+// token issued before, without waiting for the 24h expiry.
+func TestLogoutInvalidatesSessions(t *testing.T) {
+	srv, pg := newMTServer(t)
+	defer pg.Close()
+	_, _, token := makeMerchant(t, pg)
+	if rec := req(srv, "GET", "/v1/me", token, "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("before logout /me: %d", rec.Code)
+	}
+	if rec := req(srv, "POST", "/v1/logout", token, "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("logout: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := req(srv, "GET", "/v1/me", token, "", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("token must be dead after logout, got %d", rec.Code)
+	}
+}
+
+// TestReservedAndTombstonedSlugs: app routes and released slugs are not claimable.
+func TestReservedAndTombstonedSlugs(t *testing.T) {
+	srv, pg := newMTServer(t)
+	defer pg.Close()
+	_, _, tokenA := makeMerchant(t, pg)
+	_, _, tokenB := makeMerchant(t, pg)
+
+	// Reserved app/brand names are rejected.
+	for _, bad := range []string{"dashboard", "pay", "api", "healthz", "tonpayment"} {
+		if rec := req(srv, "POST", "/v1/gateways", tokenB, "", `{"slug":"`+bad+`","displayName":"x"}`); rec.Code != http.StatusConflict {
+			t.Fatalf("reserved slug %q: code=%d, want 409 (body=%s)", bad, rec.Code, rec.Body.String())
+		}
+	}
+	// Invalid characters and lengths are a 400, not a silent rename.
+	for _, bad := range []string{"ab", "caf\u00e9", "a/b"} {
+		if rec := req(srv, "POST", "/v1/gateways", tokenB, "", `{"slug":"`+bad+`","displayName":"x"}`); rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid slug %q: code=%d, want 400", bad, rec.Code)
+		}
+	}
+
+	s1 := "tomb-" + randHex(t)
+	s2 := "moved-" + randHex(t)
+	gid := jsonField(t, req(srv, "POST", "/v1/gateways", tokenA, "", `{"slug":"`+s1+`","displayName":"A"}`), "id")
+	if gid == "" {
+		t.Fatal("create A")
+	}
+	if rec := req(srv, "PATCH", "/v1/gateways/"+gid, tokenA, "", `{"slug":"`+s2+`"}`); rec.Code != http.StatusOK {
+		t.Fatalf("rename: %d %s", rec.Code, rec.Body.String())
+	}
+	// The old slug is tombstoned, the new one is taken.
+	if rec := req(srv, "POST", "/v1/gateways", tokenB, "", `{"slug":"`+s1+`","displayName":"B"}`); rec.Code != http.StatusConflict {
+		t.Fatalf("old slug after rename: code=%d, want 409", rec.Code)
+	}
+	// Deleting the link tombstones the current slug too.
+	if rec := req(srv, "DELETE", "/v1/gateways/"+gid, tokenA, "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("delete: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := req(srv, "POST", "/v1/gateways", tokenB, "", `{"slug":"`+s2+`","displayName":"B"}`); rec.Code != http.StatusConflict {
+		t.Fatalf("deleted slug: code=%d, want 409 (body=%s)", rec.Code, rec.Body.String())
+	}
+	// A fresh slug works.
+	if rec := req(srv, "POST", "/v1/gateways", tokenB, "", `{"slug":"fresh-`+randHex(t)+`","displayName":"B"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("fresh slug: %d %s", rec.Code, rec.Body.String())
+	}
+}

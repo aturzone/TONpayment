@@ -149,11 +149,12 @@ func (s *Service) Verify(ctx context.Context, in VerifyInput) (string, store.Mer
 	// 7. mint the session
 	now := s.now()
 	c := Claims{
-		MerchantID: m.ID,
-		Wallet:     wallet,
-		Admin:      s.AdminWallets[wallet],
-		IssuedAt:   now.Unix(),
-		ExpiresAt:  now.Add(s.sessionTTL()).Unix(),
+		MerchantID:     m.ID,
+		Wallet:         wallet,
+		Admin:          s.AdminWallets[wallet],
+		SessionVersion: m.SessionVersion,
+		IssuedAt:       now.Unix(),
+		ExpiresAt:      now.Add(s.sessionTTL()).Unix(),
 	}
 	return SignSession(s.SessionSecret, c), m, nil
 }

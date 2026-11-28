@@ -59,7 +59,7 @@ func clampLimit(limit int) int {
 
 func scanMerchant(s scanner) (Merchant, error) {
 	var m Merchant
-	if err := s.Scan(&m.ID, &m.Wallet, &m.Status, &m.CreatedAt); err != nil {
+	if err := s.Scan(&m.ID, &m.Wallet, &m.Status, &m.SessionVersion, &m.CreatedAt); err != nil {
 		return Merchant{}, err
 	}
 	return m, nil
@@ -80,14 +80,14 @@ func (p *Postgres) CreateMerchant(ctx context.Context, m Merchant) error {
 func (p *Postgres) GetMerchant(ctx context.Context, id string) (Merchant, bool, error) {
 	ctx, cancel := p.bctx(ctx)
 	defer cancel()
-	m, err := scanMerchant(p.pool.QueryRow(ctx, `SELECT id,wallet,status,created_at FROM merchants WHERE id=$1`, id))
+	m, err := scanMerchant(p.pool.QueryRow(ctx, `SELECT id,wallet,status,session_version,created_at FROM merchants WHERE id=$1`, id))
 	return foundMerchant(m, err)
 }
 
 func (p *Postgres) GetMerchantByWallet(ctx context.Context, wallet string) (Merchant, bool, error) {
 	ctx, cancel := p.bctx(ctx)
 	defer cancel()
-	m, err := scanMerchant(p.pool.QueryRow(ctx, `SELECT id,wallet,status,created_at FROM merchants WHERE wallet=$1`, wallet))
+	m, err := scanMerchant(p.pool.QueryRow(ctx, `SELECT id,wallet,status,session_version,created_at FROM merchants WHERE wallet=$1`, wallet))
 	return foundMerchant(m, err)
 }
 
@@ -108,7 +108,7 @@ func (p *Postgres) ListMerchants(ctx context.Context, limit, offset int) ([]Merc
 		offset = 0
 	}
 	rows, err := p.pool.Query(ctx,
-		`SELECT id,wallet,status,created_at FROM merchants ORDER BY created_at DESC LIMIT $1 OFFSET $2`,
+		`SELECT id,wallet,status,session_version,created_at FROM merchants ORDER BY created_at DESC LIMIT $1 OFFSET $2`,
 		clampLimit(limit), offset)
 	if err != nil {
 		return nil, err
@@ -123,6 +123,40 @@ func (p *Postgres) ListMerchants(ctx context.Context, limit, offset int) ([]Merc
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+func (p *Postgres) BumpSessionVersion(ctx context.Context, id string) (int, error) {
+	ctx, cancel := p.bctx(ctx)
+	defer cancel()
+	var v int
+	err := p.pool.QueryRow(ctx,
+		`UPDATE merchants SET session_version = session_version + 1 WHERE id=$1 RETURNING session_version`,
+		id).Scan(&v)
+	return v, err
+}
+
+func (p *Postgres) ReserveSlug(ctx context.Context, slug, gatewayID string) error {
+	ctx, cancel := p.bctx(ctx)
+	defer cancel()
+	_, err := p.pool.Exec(ctx,
+		`INSERT INTO slug_reservations (slug,gateway_id) VALUES ($1,NULLIF($2,'')) ON CONFLICT (slug) DO NOTHING`,
+		slug, gatewayID)
+	return err
+}
+
+func (p *Postgres) UnreserveSlug(ctx context.Context, slug string) error {
+	ctx, cancel := p.bctx(ctx)
+	defer cancel()
+	_, err := p.pool.Exec(ctx, `DELETE FROM slug_reservations WHERE slug=$1`, slug)
+	return err
+}
+
+func (p *Postgres) IsSlugReserved(ctx context.Context, slug string) (bool, error) {
+	ctx, cancel := p.bctx(ctx)
+	defer cancel()
+	var ok bool
+	err := p.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM slug_reservations WHERE slug=$1)`, slug).Scan(&ok)
+	return ok, err
 }
 
 func (p *Postgres) SetMerchantStatus(ctx context.Context, id, status string) error {

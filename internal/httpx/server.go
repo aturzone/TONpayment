@@ -152,6 +152,5 @@ func (a *api) healthz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"service": "tonpayment",
-		"env":     a.s.Cfg.Env,
 	})
 }
