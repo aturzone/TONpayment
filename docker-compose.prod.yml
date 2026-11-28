@@ -34,7 +34,19 @@ services:
       TON_TELEGRAM_ADMIN_PHONES: ${TON_TELEGRAM_ADMIN_PHONES:-}
       TON_TELEGRAM_CHAT_ID: ${TON_TELEGRAM_CHAT_ID:-}
       # Behind Caddy: trust X-Forwarded-For for rate-limit client-IP keying.
+      # Trust exactly one reverse proxy (host nginx): it overwrites X-Real-IP and
+      # appends the real peer to X-Forwarded-For. Never enable this on a directly
+      # exposed server.
       TON_TRUST_PROXY: "true"
+      # Reported by GET /version; the deploy script sets it to the deployed commit.
+      TON_VERSION: ${TON_VERSION:-dev}
+      # Abuse bounds (see README): per-IP token bucket + public donation quotas.
+      TON_RATE_LIMIT_RPS: ${TON_RATE_LIMIT_RPS:-5}
+      TON_RATE_LIMIT_BURST: ${TON_RATE_LIMIT_BURST:-40}
+      TON_DONATE_PER_IP_PER_MIN: ${TON_DONATE_PER_IP_PER_MIN:-6}
+      TON_DONATE_PER_SLUG_PER_MIN: ${TON_DONATE_PER_SLUG_PER_MIN:-30}
+      # How long an expired invoice is still checked on-chain (payment priority).
+      TON_EXPIRY_GRACE_SECONDS: ${TON_EXPIRY_GRACE_SECONDS:-3600}
       # Keep the Go heap under the container memory limit so the GC reclaims before
       # the cgroup OOM-kills us (~80% of mem_limit).
       GOMEMLIMIT: "400MiB"
@@ -43,8 +55,12 @@ services:
         condition: service_healthy
     networks:
       - proxy
+      - internal
     expose:
       - "8080"
+    # Localhost-only: host nginx is the public edge (TLS, routing, limits).
+    ports:
+      - "127.0.0.1:8092:8080"
     mem_limit: 512m
     cpus: 1.5
     healthcheck:
@@ -66,8 +82,10 @@ services:
       POSTGRES_DB: tonpayment
     volumes:
       - tonpay_pgdata:/var/lib/postgresql/data
+    # Postgres is NOT on the shared proxy network: only the API (and the web
+    # container, for readiness) can reach it, not every co-tenant on the host.
     networks:
-      - proxy
+      - internal
     mem_limit: 512m
     cpus: 1.0
     healthcheck:
@@ -83,4 +101,6 @@ volumes:
 networks:
   proxy:
     external: true
-    name: master-claude_default
+    name: tonpay-shared
+  internal:
+    driver: bridge

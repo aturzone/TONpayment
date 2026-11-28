@@ -16,6 +16,7 @@ import (
 	"github.com/aturzone/TONpayment/internal/idgen"
 	"github.com/aturzone/TONpayment/internal/store"
 	"github.com/aturzone/TONpayment/internal/tenant"
+	"github.com/aturzone/TONpayment/internal/tonaddr"
 	"github.com/aturzone/TONpayment/internal/webhook"
 )
 
@@ -59,6 +60,16 @@ func (a *api) session(next func(http.ResponseWriter, *http.Request, auth.Claims)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "invalid or expired session")
 			return
+		}
+		// A stateless token cannot know that the merchant was suspended after it was
+		// minted, so re-check the account on every control-plane call. API keys already
+		// do this; sessions must not be a 24h bypass of the kill switch.
+		if a.s.Tenant != nil {
+			m, ok, err := a.s.Tenant.GetMerchant(r.Context(), claims.MerchantID)
+			if err != nil || !ok || m.Status != store.MerchantActive {
+				writeError(w, http.StatusUnauthorized, "invalid or expired session")
+				return
+			}
 		}
 		next(w, r, claims)
 	}
@@ -170,11 +181,30 @@ func (a *api) createGateway(w http.ResponseWriter, r *http.Request, claims auth.
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	// Default the receiving address to the merchant's own (login) wallet.
+	// The receiving wallet must be the wallet the merchant just proved with ton_proof.
+	// Accepting an arbitrary address from the body let anyone claim a wallet they do
+	// not control (a cheap, targeted denial of the real owner's link) and created a
+	// public page advertising it. If a merchant wants a different destination, that
+	// wallet must be proven separately — not trusted from JSON.
 	addr := in.ReceivingAddress
 	if addr == "" {
 		addr = claims.Wallet
 	}
+	want, err := tonaddr.Canonical(claims.Wallet, a.s.Cfg.IsTestnet())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "session wallet is invalid")
+		return
+	}
+	got, err := tonaddr.Canonical(addr, a.s.Cfg.IsTestnet())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "receivingAddress: "+err.Error())
+		return
+	}
+	if got != want {
+		writeError(w, http.StatusForbidden, "receivingAddress must be the wallet you signed in with")
+		return
+	}
+	addr = got
 	g, err := a.s.TenantSvc.CreateGateway(r.Context(), tenant.CreateGatewayInput{
 		MerchantID:       claims.MerchantID,
 		Kind:             in.Kind,
@@ -436,7 +466,9 @@ func (a *api) checkout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
-	resp := map[string]any{"invoice": a.invoiceView(inv)}
+	// Public projection: a payer holding the invoice id needs address/amount/memo, not
+	// the merchant's private metadata (order ids, customer references).
+	resp := map[string]any{"invoice": a.publicInvoiceView(inv)}
 	if inv.GatewayID != "" {
 		if g, ok, _ := a.s.Tenant.GetGateway(r.Context(), inv.GatewayID); ok {
 			resp["gateway"] = publicGatewayView(g)
@@ -467,6 +499,14 @@ func (a *api) checkoutQR(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(png)
+}
+
+// publicInvoiceView is invoiceView minus the caller's opaque metadata, for the
+// public checkout endpoint.
+func (a *api) publicInvoiceView(inv store.Invoice) map[string]any {
+	v := a.invoiceView(inv)
+	delete(v, "metadata")
+	return v
 }
 
 // publicGatewayView is the public-safe projection of a link: display + branding +
@@ -516,6 +556,14 @@ func (a *api) donate(w http.ResponseWriter, r *http.Request) {
 	}
 	if !ok || g.Kind != store.ProductDonation || !g.Active {
 		writeError(w, http.StatusNotFound, "donation link not found")
+		return
+	}
+	// Donation invoice creation is unauthenticated, so it needs its own ceiling on top
+	// of the generic per-IP limiter: a rotating-IP client could otherwise create
+	// thousands of pending invoices for one link and lock out its real donors (the
+	// engine caps pending invoices per address).
+	if !a.donateIP.allowRequest(r, g.Slug) || !a.donateSlug.allow("slug|"+g.Slug) {
+		tooManyRequests(w)
 		return
 	}
 	inv, err := a.s.Service.CreateInvoiceForGateway(g, in.AmountNano, 0, in.Metadata)

@@ -33,6 +33,20 @@ type Services struct {
 type api struct {
 	s       Services
 	limiter *rateLimiter
+	// Public-donation quotas: one bucket per client IP+slug and one per slug, so a
+	// single donor (or a rotating-IP bot) cannot fill a merchant's pending set.
+	donateIP   *rateLimiter
+	donateSlug *rateLimiter
+}
+
+// perMinute converts a quota expressed per minute into the token bucket's
+// tokens-per-second rate/burst pair. A non-positive value disables the quota only
+// when zero; negative values are treated as the default by the caller.
+func perMinute(n int) (rate, burst float64) {
+	if n <= 0 {
+		return 0, 0
+	}
+	return float64(n) / 60, float64(n)
 }
 
 // NewServer builds the configured *http.Server.
@@ -42,7 +56,24 @@ func NewServer(s Services) *http.Server {
 	if s.Auth == nil {
 		s.Auth = auth.SingleKeyAuth{Key: s.Cfg.CreateAPIKey}
 	}
-	a := &api{s: s, limiter: newRateLimiter(5, 40, s.Cfg.TrustProxy)}
+	rps, burst := s.Cfg.RateLimitRPS, s.Cfg.RateLimitBurst
+	if rps <= 0 || burst <= 0 {
+		rps, burst = 5, 40
+	}
+	ipRate, ipBurst := perMinute(s.Cfg.DonatePerIPPerMin)
+	if ipRate == 0 {
+		ipRate, ipBurst = perMinute(6)
+	}
+	slugRate, slugBurst := perMinute(s.Cfg.DonatePerSlugPerMin)
+	if slugRate == 0 {
+		slugRate, slugBurst = perMinute(30)
+	}
+	a := &api{
+		s:          s,
+		limiter:    newRateLimiter(rps, burst, s.Cfg.TrustProxy),
+		donateIP:   newRateLimiter(ipRate, ipBurst, s.Cfg.TrustProxy),
+		donateSlug: newRateLimiter(slugRate, slugBurst, s.Cfg.TrustProxy),
+	}
 
 	mux := http.NewServeMux()
 	a.routes(mux)
@@ -68,6 +99,9 @@ func NewServer(s Services) *http.Server {
 
 func (a *api) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /healthz", a.healthz)
+	// /version is public on purpose: a deploy script (and a person) must be able to
+	// confirm which commit is live without database or admin credentials.
+	mux.HandleFunc("GET /version", a.version)
 	// Liveness vs readiness: /healthz says the process is up; /readyz also checks the
 	// database, so an orchestrator/proxy can stop routing to an instance whose DB is
 	// down. /metrics exposes pool + pending depth, gated by the admin token.
@@ -104,6 +138,14 @@ func (a *api) auth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, withPrincipal(r, p))
 	}
+}
+
+func (a *api) version(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"service": "tonpayment",
+		"version": a.s.Cfg.Version,
+		"env":     a.s.Cfg.Env,
+	})
 }
 
 func (a *api) healthz(w http.ResponseWriter, r *http.Request) {

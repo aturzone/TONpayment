@@ -46,6 +46,7 @@ type Service struct {
 	maxPendingPerAddr int // per-address cap on pending invoices; 0 = unlimited
 	webhook           Webhook
 	testnet           bool
+	expiryGrace       time.Duration
 	locks             keyedLocks
 }
 
@@ -61,7 +62,17 @@ func New(st store.Store, v wallet.Verifier, defaultPayTo string, defaultTTL time
 	if defaultTTL <= 0 {
 		defaultTTL = 15 * time.Minute
 	}
-	return &Service{st: st, verifier: v, defaultPayTo: defaultPayTo, currency: "TON", defaultTTL: defaultTTL, maxTTL: MaxTTL, webhook: wh}
+	return &Service{st: st, verifier: v, defaultPayTo: defaultPayTo, currency: "TON", defaultTTL: defaultTTL, maxTTL: MaxTTL, webhook: wh, expiryGrace: time.Hour}
+}
+
+// SetExpiryGrace configures how long past its TTL an unpaid invoice is still
+// checked on-chain (so a payment that landed just before expiry still settles).
+// Past the grace, expiry is final and the poller stops spending toncenter calls on
+// the invoice. 0 keeps the default 1h; a negative value disables the cutoff.
+func (s *Service) SetExpiryGrace(d time.Duration) {
+	if d >= 0 {
+		s.expiryGrace = d
+	}
 }
 
 // SetLimits configures resource bounds: the maximum invoice TTL, and caps on the
@@ -80,24 +91,52 @@ func (s *Service) SetLimits(maxTTL time.Duration, maxPending, maxPendingPerAddr 
 // when callers poll status concurrently. Correct for a single instance; running
 // multiple instances additionally relies on the store's atomic claim (the
 // ClaimInvoiceForSettlement / ExpireInvoice transitions) for correctness.
+//
+// Entries are reference-counted and deleted when the last holder unlocks: a lock
+// map keyed by an attacker-influenced id must not grow forever.
 type keyedLocks struct {
 	mu sync.Mutex
-	m  map[string]*sync.Mutex
+	m  map[string]*keyedLock
+}
+
+type keyedLock struct {
+	mu   sync.Mutex
+	refs int
 }
 
 func (k *keyedLocks) lock(key string) func() {
 	k.mu.Lock()
 	if k.m == nil {
-		k.m = map[string]*sync.Mutex{}
+		k.m = map[string]*keyedLock{}
 	}
 	l := k.m[key]
 	if l == nil {
-		l = &sync.Mutex{}
+		l = &keyedLock{}
 		k.m[key] = l
 	}
+	l.refs++
 	k.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		k.mu.Lock()
+		l.refs--
+		if l.refs == 0 {
+			delete(k.m, key)
+		}
+		k.mu.Unlock()
+	}
+}
+
+// pastGrace reports whether the invoice expired longer ago than the configured
+// grace. Within the grace we keep verifying (a payment may have landed just before
+// expiry); past it, expiry is final and no network read is spent on it.
+func (s *Service) pastGrace(inv store.Invoice) bool {
+	if inv.ExpiresAt.IsZero() || s.expiryGrace <= 0 {
+		return false
+	}
+	return time.Now().After(inv.ExpiresAt.Add(s.expiryGrace))
 }
 
 // CreateInvoice builds a pending invoice for amountNano (nanoTON), valid for ttl
@@ -228,6 +267,11 @@ func (s *Service) CheckPending(ctx context.Context, concurrency int) {
 	byAddr := map[string][]store.Invoice{}
 	order := make([]string, 0)
 	for _, inv := range pending {
+		if s.pastGrace(inv) {
+			// Nobody can settle it anymore: expire it without a toncenter read.
+			_, _ = s.expire(inv)
+			continue
+		}
 		if _, seen := byAddr[inv.PayTo]; !seen {
 			order = append(order, inv.PayTo)
 		}
@@ -282,6 +326,9 @@ func (s *Service) CheckStatus(id string) (store.Invoice, error) {
 	}
 	if inv.Status != store.StatusPending {
 		return inv, nil // paid or expired: terminal
+	}
+	if s.pastGrace(inv) {
+		return s.expire(inv)
 	}
 
 	paid, tx, err := s.verifier.Verify(inv) // network read — outside the lock

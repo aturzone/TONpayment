@@ -161,26 +161,51 @@ func (rl *rateLimiter) sweep(now time.Time) {
 
 func (rl *rateLimiter) wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !rl.allow(clientIP(r, rl.trustProxy)) {
-			writeError(w, http.StatusTooManyRequests, "rate limit exceeded; slow down")
+		if !rl.allowRequest(r, "") {
+			tooManyRequests(w)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-// clientIP returns a best-effort client IP for rate-limit keying. The
-// X-Forwarded-For header is only honored when trustProxy is set (TON_TRUST_PROXY),
-// because a directly-reachable server must not let any client forge the header to
-// mint a fresh rate-limit bucket per request; otherwise the connection's remote
-// address is used.
+// allowRequest keys the bucket by client IP plus an optional suffix (e.g. a slug),
+// so one budget can be shared by all clients of a resource and another per client.
+func (rl *rateLimiter) allowRequest(r *http.Request, suffix string) bool {
+	key := clientIP(r, rl.trustProxy)
+	if suffix != "" {
+		key += "|" + suffix
+	}
+	return rl.allow(key)
+}
+
+// tooManyRequests answers 429 with a Retry-After so a well-behaved client backs off
+// instead of hammering. One second is the smallest meaningful hint for this limiter.
+func tooManyRequests(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	writeError(w, http.StatusTooManyRequests, "rate limit exceeded; slow down")
+}
+
+// clientIP returns the client IP used for rate-limit keying.
+//
+// With TON_TRUST_PROXY the service sits behind exactly one trusted reverse proxy
+// (nginx here), which overwrites X-Real-IP with $remote_addr and appends our
+// peer's address to X-Forwarded-For. We therefore trust X-Real-IP first and the
+// RIGHT-most XFF hop second. The left-most XFF values are supplied by the client:
+// trusting them (the previous behaviour) let anyone mint a fresh bucket per request
+// by rotating the header. Without a trusted proxy, only the socket peer is used.
 func clientIP(r *http.Request, trustProxy bool) string {
 	if trustProxy {
+		if ip := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(ip) != nil {
+			return ip
+		}
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			if i := strings.IndexByte(xff, ','); i >= 0 {
-				return strings.TrimSpace(xff[:i])
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if ip := strings.TrimSpace(parts[i]); net.ParseIP(ip) != nil {
+					return ip
+				}
 			}
-			return strings.TrimSpace(xff)
 		}
 	}
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {

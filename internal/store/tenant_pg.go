@@ -530,6 +530,10 @@ func (p *Postgres) AppendAudit(ctx context.Context, actor, action, target string
 func (p *Postgres) PutChallenge(ctx context.Context, nonce string, ttl time.Duration) error {
 	ctx, cancel := p.bctx(ctx)
 	defer cancel()
+	// Opportunistic cleanup: challenges are single-use rows and the endpoint is public,
+	// so without a purge the table grows forever (and an attacker can drive that).
+	// The expires_at index makes this cheap.
+	_, _ = p.pool.Exec(ctx, `DELETE FROM auth_challenges WHERE expires_at < now()`)
 	_, err := p.pool.Exec(ctx,
 		`INSERT INTO auth_challenges (nonce,expires_at) VALUES ($1, now() + make_interval(secs => $2))`,
 		nonce, ttl.Seconds())

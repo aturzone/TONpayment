@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -62,7 +63,18 @@ type tcTx struct {
 		Destination string `json:"destination"`
 		Value       string `json:"value"` // nanoTON, as a string
 		Message     string `json:"message"`
+		Bounced     bool   `json:"bounced"` // this message is itself a bounce
 	} `json:"in_msg"`
+	// OutMsgs lets us detect the other failure mode: the receiving account accepted
+	// the message and then bounced the funds back (an uninitialized/wrong contract).
+	// in_msg.value still shows the amount in that case, so without this a returned
+	// transfer would be credited as paid.
+	OutMsgs []struct {
+		Bounced     bool   `json:"bounced"`
+		Value       string `json:"value"`
+		Destination string `json:"destination"`
+		Message     string `json:"message"`
+	} `json:"out_msgs"`
 }
 
 type tcResponse struct {
@@ -70,38 +82,72 @@ type tcResponse struct {
 	Result []tcTx `json:"result"`
 }
 
-// fetchTransactions reads payTo's recent incoming transactions once, after waiting
-// for a slot in the shared rate budget. ctx bounds both the wait and the request.
-func (v *TonVerifier) fetchTransactions(ctx context.Context, payTo string) ([]tcTx, error) {
+// Page bounds: up to 5 pages of 100 transactions per address per check. Pagination
+// stops as soon as a page reaches back past `since` (the oldest invoice creation),
+// so a busy address does not silently lose a payment beyond the first window and a
+// quiet one still costs a single request.
+const (
+	txPageSize = 100
+	maxTxPages = 5
+)
+
+// fetchTransactions reads payTo's incoming transactions, newest first, paging back
+// until it passes `since` (unix seconds; 0 = one page). Each page waits for a slot
+// in the shared rate budget. ctx bounds both the wait and every request.
+func (v *TonVerifier) fetchTransactions(ctx context.Context, payTo string, since int64) ([]tcTx, error) {
 	if payTo == "" {
 		return nil, errors.New("invoice has no receiving address")
 	}
-	if err := v.limiter.wait(ctx); err != nil {
-		return nil, err
+	var all []tcTx
+	lt := ""
+	for page := 0; page < maxTxPages; page++ {
+		if err := v.limiter.wait(ctx); err != nil {
+			return all, err
+		}
+		q := url.Values{}
+		q.Set("address", payTo)
+		q.Set("limit", strconv.Itoa(txPageSize))
+		q.Set("archival", "true")
+		if lt != "" {
+			q.Set("lt", lt)
+		}
+		if v.apiKey != "" {
+			q.Set("api_key", v.apiKey)
+		}
+		u := strings.TrimRight(v.apiBase, "/") + "/getTransactions?" + q.Encode()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return all, err
+		}
+		resp, err := v.http.Do(req)
+		if err != nil {
+			return all, err
+		}
+		var body tcResponse
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			// 429 included: fail closed, the invoice(s) stay pending and retry next tick.
+			return all, fmt.Errorf("toncenter status %d", resp.StatusCode)
+		}
+		err = json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&body)
+		resp.Body.Close()
+		if err != nil {
+			return all, err
+		}
+		all = append(all, body.Result...)
+		if len(body.Result) < txPageSize {
+			break
+		}
+		last := body.Result[len(body.Result)-1]
+		if last.TransactionID.Lt == "" {
+			break
+		}
+		lt = last.TransactionID.Lt
+		if since > 0 && last.Utime > 0 && last.Utime < since {
+			break
+		}
 	}
-	u := fmt.Sprintf("%s/getTransactions?address=%s&limit=30&archival=true",
-		strings.TrimRight(v.apiBase, "/"), url.QueryEscape(payTo))
-	if v.apiKey != "" {
-		u += "&api_key=" + url.QueryEscape(v.apiKey)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := v.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		// 429 included: fail closed, the invoice(s) stay pending and retry next tick.
-		return nil, fmt.Errorf("toncenter status %d", resp.StatusCode)
-	}
-	var body tcResponse
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return nil, err
-	}
-	return body.Result, nil
+	return all, nil
 }
 
 // matchInvoice reports whether any tx in txs satisfies inv. It is a pure function
@@ -116,11 +162,63 @@ func (v *TonVerifier) fetchTransactions(ctx context.Context, payTo string) ([]tc
 // by toncenter scoping results to the queried address (every in_msg here is a
 // message TO inv.PayTo); the memo+amount match then binds the payment to THIS
 // invoice. See SECURITY.md.
+// bouncedBack reports whether the transaction returned the incoming transfer to the
+// payer. toncenter v2 does not expose the message bounce flag, so this recognises
+// the bounce shape instead: an out message of the same transaction that goes back
+// to the payer, carries no comment, and returns essentially the whole value (a
+// bounce refunds the message value minus small forwarding fees). Without this, a
+// transfer to an account that rejects/returns it would still look paid because
+// in_msg.value shows the amount.
+func bouncedBack(tx tcTx) bool {
+	if tx.InMsg.Bounced {
+		return true
+	}
+	inVal, err := strconv.ParseInt(tx.InMsg.Value, 10, 64)
+	if err != nil || inVal <= 0 || tx.InMsg.Source == "" {
+		return false
+	}
+	pyer, err := tonaddr.Parse(tx.InMsg.Source)
+	if err != nil {
+		return false
+	}
+	for _, om := range tx.OutMsgs {
+		if om.Bounced {
+			if n, err := strconv.ParseInt(om.Value, 10, 64); err == nil && n > 0 {
+				return true
+			}
+		}
+		if om.Message != "" || om.Destination == "" {
+			continue
+		}
+		dst, err := tonaddr.Parse(om.Destination)
+		if err != nil || dst.Raw() != pyer.Raw() {
+			continue
+		}
+		outVal, err := strconv.ParseInt(om.Value, 10, 64)
+		if err != nil {
+			continue
+		}
+		// Fees are a fraction of a percent; 90% is comfortably below a refund and far
+		// above any legitimate forwarding a merchant wallet does in the same tx.
+		if float64(outVal) >= 0.9*float64(inVal) {
+			return true
+		}
+	}
+	return false
+}
+
 func matchInvoice(inv store.Invoice, txs []tcTx) (bool, string) {
 	// inv.PayTo is canonical, but toncenter may return the destination in a different
 	// representation of the same account, so compare by account identity, not string.
 	want, wantErr := tonaddr.Parse(inv.PayTo)
 	for _, tx := range txs {
+		// A bounced message is a refund: never credit it.
+		if tx.InMsg.Bounced {
+			continue
+		}
+		if bouncedBack(tx) {
+			continue
+		}
 		if tx.InMsg.Message != inv.Memo {
 			continue
 		}
@@ -165,7 +263,11 @@ func (v *TonVerifier) Verify(inv store.Invoice) (bool, string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	txs, err := v.fetchTransactions(ctx, inv.PayTo)
+	since := int64(0)
+	if !inv.CreatedAt.IsZero() {
+		since = inv.CreatedAt.Add(-time.Hour).Unix()
+	}
+	txs, err := v.fetchTransactions(ctx, inv.PayTo, since)
 	if err != nil {
 		return false, "", err
 	}
@@ -183,7 +285,16 @@ func (v *TonVerifier) VerifyAddress(ctx context.Context, payTo string, invs []st
 	for i := range invs {
 		out[i].Invoice = invs[i]
 	}
-	txs, err := v.fetchTransactions(ctx, payTo)
+	var since int64
+	for i := range invs {
+		if !invs[i].CreatedAt.IsZero() {
+			t := invs[i].CreatedAt.Add(-time.Hour).Unix()
+			if since == 0 || t < since {
+				since = t
+			}
+		}
+	}
+	txs, err := v.fetchTransactions(ctx, payTo, since)
 	if err != nil {
 		for i := range out {
 			out[i].Err = err

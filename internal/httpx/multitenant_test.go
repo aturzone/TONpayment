@@ -326,3 +326,69 @@ func TestWebhookDelete(t *testing.T) {
 		t.Fatalf("webhooks should be empty after delete, got %d (body=%s)", len(m.Webhooks), rec.Body.String())
 	}
 }
+
+// TestGatewayRejectsUnprovenReceivingAddress: the receiving wallet must be the
+// ton_proof-proven login wallet. Accepting an arbitrary address from the body let
+// anyone squat a wallet they do not control (blocking its real owner) — audit TP-09.
+func TestGatewayRejectsUnprovenReceivingAddress(t *testing.T) {
+	srv, pg := newMTServer(t)
+	defer pg.Close()
+	_, wallet, token := makeMerchant(t, pg)
+
+	// A different, valid wallet is rejected.
+	var other tonaddr.Address
+	other.Hash[0] = 0x44
+	if rec := req(srv, "POST", "/v1/gateways", token, "", `{"slug":"squat-`+randHex(t)+`","displayName":"x","receivingAddress":"`+other.String()+`"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("unproven receiving address: code=%d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// The same wallet in its bounceable (EQ) form is the same account and is accepted.
+	a, err := tonaddr.Parse(wallet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := req(srv, "POST", "/v1/gateways", token, "", `{"slug":"own-`+randHex(t)+`","displayName":"x","receivingAddress":"`+a.Friendly(true)+`"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("same wallet (EQ form): code=%d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+// TestCheckoutHidesInvoiceMetadata: the public checkout is keyed by the invoice id
+// and must not expose the merchant's opaque metadata (order ids, references).
+func TestCheckoutHidesInvoiceMetadata(t *testing.T) {
+	srv, pg := newMTServer(t)
+	defer pg.Close()
+	_, _, token := makeMerchant(t, pg)
+	slug := "meta-" + randHex(t)
+	if rec := req(srv, "POST", "/v1/gateways", token, "", `{"kind":"donation","slug":"`+slug+`","displayName":"Tips"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("create donation link: %d %s", rec.Code, rec.Body.String())
+	}
+	rec := req(srv, "POST", "/v1/donate/"+slug, "", "", `{"amountNano":500000000,"metadata":{"orderId":"SECRET-REF"}}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("donate: %d %s", rec.Code, rec.Body.String())
+	}
+	id := jsonField(t, rec, "id")
+	rec = req(srv, "GET", "/v1/checkout/"+id, "", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("checkout: %d %s", rec.Code, rec.Body.String())
+	}
+	if body := rec.Body.String(); strings.Contains(body, "SECRET-REF") || strings.Contains(body, `"metadata"`) {
+		t.Fatalf("public checkout leaked invoice metadata: %s", body)
+	}
+}
+
+// TestSuspendedMerchantLosesControlPlane: a stateless session token must not keep
+// working after the merchant is suspended.
+func TestSuspendedMerchantLosesControlPlane(t *testing.T) {
+	srv, pg := newMTServer(t)
+	defer pg.Close()
+	id, _, token := makeMerchant(t, pg)
+	if rec := req(srv, "GET", "/v1/me", token, "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("active merchant /me: %d", rec.Code)
+	}
+	if err := pg.SetMerchantStatus(context.Background(), id, store.MerchantSuspended); err != nil {
+		t.Fatal(err)
+	}
+	if rec := req(srv, "GET", "/v1/me", token, "", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("suspended merchant /me: code=%d, want 401", rec.Code)
+	}
+}
