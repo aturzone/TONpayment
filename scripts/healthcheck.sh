@@ -25,6 +25,12 @@ alert() {
   set -a; . /opt/tonpayment/.env; set +a
   [ -n "${TON_TELEGRAM_BOT_TOKEN:-}" ] || return 0
   local chat="${TON_TELEGRAM_CHAT_ID:-}"
+  if [ -z "$chat" ]; then
+    # The admin bot binds its alert group at runtime (/setup), not via env; read the
+    # bound chat id from the bot state table so alerts still work.
+    chat="$(docker exec tonpay-postgres psql -U ton -d tonpayment -tAc \
+      "select value from telegram_bot_state where key='chat_id'" 2>/dev/null | tr -d '[:space:]')"
+  fi
   [ -n "$chat" ] || return 0
   curl -s --max-time 8 -X POST "https://api.telegram.org/bot${TON_TELEGRAM_BOT_TOKEN}/sendMessage" \
     -d "chat_id=${chat}" --data-urlencode "text=$1" >/dev/null 2>&1 || true
