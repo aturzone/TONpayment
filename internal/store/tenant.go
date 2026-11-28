@@ -213,6 +213,9 @@ type TenantStore interface {
 	// CountAssetsByMerchant bounds how many images a single merchant may store in the
 	// ledger DB (uploaded bytes live in Postgres), so one account can't bloat it.
 	CountAssetsByMerchant(ctx context.Context, merchantID string) (int, error)
+	// DeleteAsset removes an uploaded image, scoped to its owner; false = not found or
+	// not owned (the caller returns 404 either way, leaking nothing).
+	DeleteAsset(ctx context.Context, id, merchantID string) (bool, error)
 
 	// --- audit + ton_proof challenges ---
 	AppendAudit(ctx context.Context, actor, action, target string, meta map[string]any) error

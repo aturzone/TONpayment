@@ -1,8 +1,10 @@
 package httpx
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -13,8 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/aturzone/TONpayment/internal/auth"
 	"github.com/aturzone/TONpayment/internal/config"
+	"github.com/aturzone/TONpayment/internal/secure"
 	"github.com/aturzone/TONpayment/internal/service"
 	"github.com/aturzone/TONpayment/internal/store"
 	"github.com/aturzone/TONpayment/internal/tenant"
@@ -28,6 +33,12 @@ const testSessionSecret = "test-session-secret-key-1234"
 // tested in the auth package; here we mint session tokens directly to exercise the
 // control plane, data plane, scoping and checkout over real HTTP.
 func newMTServer(t *testing.T) (*http.Server, *store.Postgres) {
+	t.Helper()
+	return newMTServerFee(t, 0, "")
+}
+
+// newMTServerFee is newMTServer with a platform fee configured (bps, wallet).
+func newMTServerFee(t *testing.T, feeBps int, feeWallet string) (*http.Server, *store.Postgres) {
 	t.Helper()
 	url := os.Getenv("TON_TEST_DATABASE_URL")
 	if url == "" {
@@ -50,6 +61,10 @@ func newMTServer(t *testing.T) (*http.Server, *store.Postgres) {
 		Tenant:        pg,
 		TenantSvc:     tenant.New(pg, false),
 		SessionSecret: secret,
+		SecretKey:     secure.Key(testSessionSecret, "webhook-secrets"),
+	}
+	if feeBps > 0 {
+		svc.SetFee(feeBps, feeWallet)
 	}
 	return NewServer(svcs), pg
 }
@@ -453,5 +468,120 @@ func TestReservedAndTombstonedSlugs(t *testing.T) {
 	// A fresh slug works.
 	if rec := req(srv, "POST", "/v1/gateways", tokenB, "", `{"slug":"fresh-`+randHex(t)+`","displayName":"B"}`); rec.Code != http.StatusCreated {
 		t.Fatalf("fresh slug: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestPlatformFeeIsServerComputedAndEncryptedWebhookSecret covers the fee snapshot on
+// invoices and encryption-at-rest for webhook signing secrets.
+func TestPlatformFeeAndWebhookSecretAtRest(t *testing.T) {
+	var feeWallet tonaddr.Address
+	feeWallet.Hash[0] = 0x71
+	srv, pg := newMTServerFee(t, 150, feeWallet.String())
+	defer pg.Close()
+	_, _, token := makeMerchant(t, pg)
+	slug := "fee-" + randHex(t)
+	if rec := req(srv, "POST", "/v1/gateways", token, "", `{"kind":"donation","slug":"`+slug+`","displayName":"Fee"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("gateway: %d %s", rec.Code, rec.Body.String())
+	}
+	rec := req(srv, "POST", "/v1/donate/"+slug, "", "", `{"amountNano":2000000000}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("donate: %d %s", rec.Code, rec.Body.String())
+	}
+	invID := jsonField(t, rec, "id")
+	var body map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if got, _ := body["feeNano"].(float64); int64(got) != 30_000_000 { // 1.5% of 2 TON
+		t.Fatalf("invoice feeNano = %v, want 30000000 (body=%s)", body["feeNano"], rec.Body.String())
+	}
+	// Public checkout returns the same server-computed fee.
+	rec = req(srv, "GET", "/v1/checkout/"+invID, "", "", "")
+	var co struct {
+		Fee map[string]any `json:"fee"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &co); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := co.Fee["feeNano"].(float64); int64(got) != 30_000_000 {
+		t.Fatalf("checkout feeNano = %v, want 30000000", co.Fee["feeNano"])
+	}
+
+	// Webhook secret: returned once in plaintext, stored encrypted.
+	_, _, tokenHook := makeMerchant(t, pg)
+	gid := jsonField(t, req(srv, "POST", "/v1/gateways", tokenHook, "", `{"kind":"payment","slug":"hooks-`+randHex(t)+`","displayName":"H"}`), "id")
+	rec = req(srv, "POST", "/v1/gateways/"+gid+"/webhooks", tokenHook, "", `{"url":"https://example.com/hook"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create webhook: %d %s", rec.Code, rec.Body.String())
+	}
+	plain := jsonField(t, rec, "secret")
+	if len(plain) < 10 {
+		t.Fatalf("webhook secret not returned once: %q", plain)
+	}
+	stored := rawWebhookSecret(t)
+	if stored == plain || len(stored) < 4 || stored[:3] != "v1:" {
+		t.Fatalf("webhook secret not encrypted at rest: stored=%q", stored)
+	}
+	// The list endpoint never returns the secret.
+	rec = req(srv, "GET", "/v1/gateways/"+gid+"/webhooks", tokenHook, "", "")
+	if strings.Contains(rec.Body.String(), plain) {
+		t.Fatalf("webhook list leaked the secret: %s", rec.Body.String())
+	}
+}
+
+// rawWebhookSecret reads the stored column directly, to prove encryption at rest.
+func rawWebhookSecret(t *testing.T) string {
+	t.Helper()
+	url := os.Getenv("TON_TEST_DATABASE_URL")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	var secret string
+	if err := pool.QueryRow(ctx, `SELECT secret FROM webhook_endpoints ORDER BY created_at DESC LIMIT 1`).Scan(&secret); err != nil {
+		t.Fatal(err)
+	}
+	return secret
+}
+
+// TestAssetUploadAndDelete: one of the merchant's uploaded images can be removed,
+// which is what frees a slot under the 20-image cap.
+func TestAssetUploadAndDelete(t *testing.T) {
+	srv, pg := newMTServer(t)
+	defer pg.Close()
+	_, _, token := makeMerchant(t, pg)
+	png, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+	newReq := func(method, path string) *http.Request {
+		r := httptest.NewRequest(method, path, bytes.NewReader(png))
+		r.Header.Set("Content-Type", "image/png")
+		r.Header.Set("Authorization", "Bearer "+token)
+		return r
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, newReq("POST", "/v1/assets"))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload: %d %s", rec.Code, rec.Body.String())
+	}
+	var up struct {
+		URL string `json:"url"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &up)
+	if !strings.HasPrefix(up.URL, "/v1/asset/") {
+		t.Fatalf("upload url: %q", up.URL)
+	}
+	id := strings.TrimPrefix(up.URL, "/v1/asset/")
+	del := httptest.NewRequest("DELETE", "/v1/assets/"+id, nil)
+	del.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, del)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete: %d %s", rec.Code, rec.Body.String())
+	}
+	// The image is gone from the public endpoint too.
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, httptest.NewRequest("GET", "/v1/asset/"+id, nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("asset after delete: %d, want 404", rec.Code)
 	}
 }

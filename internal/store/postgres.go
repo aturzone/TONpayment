@@ -54,7 +54,7 @@ func NewPostgres(ctx context.Context, url string, maxConns int) (*Postgres, erro
 		return nil, err
 	}
 	p := &Postgres{pool: pool}
-	if _, err := pool.Exec(ctx, schemaSQL); err != nil {
+	if err := p.migrateLocked(ctx, schemaSQL); err != nil {
 		pool.Close()
 		return nil, err
 	}
@@ -74,9 +74,31 @@ func (p *Postgres) Stat() *pgxpool.Stat { return p.pool.Stat() }
 // It is idempotent and is called from main() only when multi-tenant mode is on, so
 // a single-tenant database never grows these tables. Splitting it from the base
 // schema (applied in NewPostgres) keeps OSS single-tenant deployments minimal.
-func (p *Postgres) MigrateTenant(ctx context.Context) error {
-	_, err := p.pool.Exec(ctx, tenantSchemaSQL)
+// migrationLockKey serializes schema DDL across processes: two instances (or two
+// parallel `go test` packages sharing a database) starting together would otherwise
+// race on CREATE TABLE/ALTER and fail with a duplicate pg_type catalog entry.
+const migrationLockKey int64 = 721908254
+
+// migrateLocked runs schema DDL while holding a Postgres session advisory lock on a
+// dedicated connection.
+func (p *Postgres) migrateLocked(ctx context.Context, sql string) error {
+	conn, err := p.pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, migrationLockKey); err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, migrationLockKey)
+	}()
+	_, err = conn.Exec(ctx, sql)
 	return err
+}
+
+func (p *Postgres) MigrateTenant(ctx context.Context) error {
+	return p.migrateLocked(ctx, tenantSchemaSQL)
 }
 
 // opTimeout bounds every query so a stalled database cannot block a request handler

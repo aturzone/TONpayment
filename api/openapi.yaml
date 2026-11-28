@@ -8,6 +8,18 @@ info:
     confirms payment by matching the (receiving address, memo, amount) triple. It
     never holds keys or moves funds. This document is the single source of truth
     for the API — generate typed clients (web, mobile) from it.
+
+    ## Modes
+
+    **Single-tenant (default, self-hosted).** `/v1/invoices` is open (or guarded by
+    `TON_CREATE_API_KEY`) and reads are guarded by the same key when set.
+
+    **Multi-tenant (hosted platform, `TON_MULTITENANT=1`).** Merchants sign in with
+    a TON wallet (ton_proof), create one link per wallet, and use a per-merchant API
+    key for `/v1/invoices` (writes **and** reads; create must name a `gatewayId` the
+    caller owns). Public pages use `/v1/link`, `/v1/donate`, `/v1/checkout`,
+    `/v1/asset` and `/v1/fee` without authentication. Webhook bodies are the stored
+    invoice (no derived `deeplink`/`qr`) signed with `X-Signature`.
   license:
     name: MIT
     url: https://github.com/aturzone/TONpayment/blob/main/LICENSE
@@ -15,11 +27,13 @@ info:
 servers:
   - url: http://localhost:8080
     description: Local dev
-  - url: https://api.example.com
-    description: Production (replace with your host)
+  - url: https://tonpayment.net
+    description: Hosted platform (API at /v1) — or your own deployment
 
 tags:
   - name: invoices
+  - name: platform
+  - name: public
   - name: health
 
 paths:
@@ -188,6 +202,389 @@ paths:
                   service: { type: string }
                   env: { type: string }
 
+
+  # ---------------------------------------------------------------- platform
+  /v1/auth/challenge:
+    post:
+      tags: [platform]
+      summary: Issue a single-use ton_proof challenge
+      responses:
+        '200':
+          description: Challenge payload to embed in the wallet connect request
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  payload: { type: string }
+                required: [payload]
+
+  /v1/auth/verify:
+    post:
+      tags: [platform]
+      summary: Verify a ton_proof and mint a merchant session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                address: { type: string, description: Wallet address that signed (EQ…/UQ…/raw) }
+                publicKey: { type: string, description: Optional hex ed25519 key (undeployed wallets) }
+                proof:
+                  type: object
+                  properties:
+                    timestamp: { type: integer, format: int64 }
+                    domain: { type: object, properties: { value: { type: string } } }
+                    payload: { type: string }
+                    signature: { type: string, description: base64 ed25519 signature }
+                  required: [timestamp, domain, payload, signature]
+              required: [address, proof]
+      responses:
+        '200':
+          description: Session token (24h, stateless, revocable via /v1/logout)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: { type: string }
+                  merchantId: { type: string }
+                  wallet: { type: string }
+                required: [token, merchantId, wallet]
+        '401': { $ref: '#/components/responses/Error' }
+
+  /v1/logout:
+    post:
+      tags: [platform]
+      summary: Revoke every session for the merchant
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200':
+          description: Sessions bumped; earlier tokens are now invalid
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  loggedOut: { type: boolean }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /v1/me:
+    get:
+      tags: [platform]
+      summary: Current merchant
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200':
+          description: Merchant + admin flag
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  merchant: { $ref: '#/components/schemas/Merchant' }
+                  admin: { type: boolean }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /v1/gateways:
+    post:
+      tags: [platform]
+      summary: Create a donation link or payment gateway
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                kind: { type: string, enum: [donation, payment], default: payment }
+                slug: { type: string, description: "3-40 url-safe chars; not reserved" }
+                displayName: { type: string, maxLength: 80 }
+                receivingAddress: { type: string, description: Must be the proven login wallet (EQ/UQ forms accepted) }
+                branding: { type: object, description: primary/successMessage/image/logo/website/telegram/x }
+                contact: { type: object, description: Optional PII for payment links; never public }
+              required: [slug]
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Gateway' }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+    get:
+      tags: [platform]
+      summary: List the merchant's links
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200':
+          description: Links
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  gateways:
+                    type: array
+                    items: { $ref: '#/components/schemas/Gateway' }
+
+  /v1/gateways/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [platform]
+      summary: Read one of the merchant's links
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Gateway' }
+        '404': { $ref: '#/components/responses/Error' }
+    patch:
+      tags: [platform]
+      summary: Update slug/kind/display fields; a released slug is tombstoned
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                slug: { type: string }
+                kind: { type: string, enum: [donation, payment] }
+                displayName: { type: string }
+                branding: { type: object }
+                contact: { type: object }
+                active: { type: boolean }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Gateway' }
+        '409': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [platform]
+      summary: Delete a link (frees the wallet, tombstones the slug)
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200':
+          description: Deleted
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/gateways/{id}/webhooks:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [platform]
+      summary: List the link's webhook endpoints (secrets are never returned)
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200':
+          description: Endpoints
+    post:
+      tags: [platform]
+      summary: Add a signed webhook endpoint (secret shown once)
+      description: URL must be public https; redirects and private/link-local targets are refused. Max 5 endpoints per link.
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                url: { type: string }
+                secret: { type: string, description: Optional; generated when omitted }
+              required: [url]
+      responses:
+        '201':
+          description: Endpoint created (secret returned once)
+        '400': { $ref: '#/components/responses/Error' }
+
+  /v1/keys:
+    post:
+      tags: [platform]
+      summary: Issue a per-merchant API key (raw key shown once)
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode: { type: string, enum: [live, test] }
+                label: { type: string }
+      responses:
+        '201':
+          description: Key created
+        '401': { $ref: '#/components/responses/Error' }
+    get:
+      tags: [platform]
+      summary: List API key prefixes (never the key)
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200':
+          description: Keys
+
+  /v1/keys/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    delete:
+      tags: [platform]
+      summary: Revoke an API key
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200':
+          description: Revoked
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/assets:
+    post:
+      tags: [platform]
+      summary: Upload a link image (PNG/JPEG/WebP/GIF, max 256 KB)
+      description: The bytes are sniffed; only raster images are stored. Max 20 images per merchant.
+      security: [{ BearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          image/png:
+            schema: { type: string, format: binary }
+      responses:
+        '201':
+          description: Stored
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  url: { type: string, example: /v1/asset/img_abc }
+        '413': { $ref: '#/components/responses/Error' }
+        '415': { $ref: '#/components/responses/Error' }
+
+  /v1/assets/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    delete:
+      tags: [platform]
+      summary: Delete one of the merchant's uploaded images
+      security: [{ BearerAuth: [] }]
+      responses:
+        '200':
+          description: Deleted
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/asset/{id}:
+    get:
+      tags: [public]
+      summary: Serve a stored link image (public, long-cached)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Image bytes
+          content:
+            image/png:
+              schema: { type: string, format: binary }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/link/{slug}:
+    get:
+      tags: [public]
+      summary: Public view of a link (display, branding, kind, active)
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Public link
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Gateway' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/donate/{slug}:
+    post:
+      tags: [public]
+      summary: Create a tip invoice for a donation link
+      description: Unauthenticated but rate-limited (per IP and per link).
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                amountNano: { type: integer, format: int64, minimum: 1 }
+                metadata: { type: object, additionalProperties: { type: string } }
+              required: [amountNano]
+      responses:
+        '201':
+          description: Invoice
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Invoice' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /v1/checkout/{id}:
+    get:
+      tags: [public]
+      summary: Hosted checkout data for an invoice (the invoice id is the capability)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Invoice + link branding + server-computed fee
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invoice: { $ref: '#/components/schemas/Invoice' }
+                  gateway: { $ref: '#/components/schemas/Gateway' }
+                  fee: { $ref: '#/components/schemas/Fee' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/checkout/{id}/qr:
+    get:
+      tags: [public]
+      summary: QR PNG of the invoice deeplink
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: size, in: query, schema: { type: integer, minimum: 64, maximum: 1024 } }
+      responses:
+        '200':
+          description: PNG
+          content:
+            image/png:
+              schema: { type: string, format: binary }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /v1/fee:
+    get:
+      tags: [public]
+      summary: Platform fee configuration
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Fee' }
+
+  /version:
+    get:
+      tags: [health]
+      summary: Deployed version
+      responses:
+        '200':
+          description: Service, version and environment
+
 components:
   securitySchemes:
     ApiKeyHeader:
@@ -205,6 +602,13 @@ components:
       required: true
       schema: { type: string }
       example: inv_Hr0bx95etpRW
+
+  responses:
+    Error:
+      description: Error response
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
 
   schemas:
     CreateInvoiceRequest:
@@ -262,13 +666,42 @@ components:
         expiresAt: { type: string, format: date-time }
       required: [id, status, payTo, memo, amountNano, amount, currency, deeplink, qr, createdAt, expiresAt]
 
+    Merchant:
+      type: object
+      properties:
+        id: { type: string }
+        wallet: { type: string }
+        status: { type: string, enum: [active, suspended] }
+        sessionVersion: { type: integer }
+        createdAt: { type: string, format: date-time }
+
+    Gateway:
+      type: object
+      properties:
+        id: { type: string }
+        merchantId: { type: string }
+        kind: { type: string, enum: [donation, payment] }
+        slug: { type: string }
+        displayName: { type: string }
+        branding: { type: object }
+        receivingAddress: { type: string }
+        active: { type: boolean }
+        createdAt: { type: string, format: date-time }
+
+    Fee:
+      type: object
+      properties:
+        feeBps: { type: integer, description: Basis points (100 = 1%) }
+        feeWallet: { type: string }
+        feeNano: { type: integer, format: int64, description: Fee for this invoice in nanoTON (checkout only) }
+
     Error:
       type: object
       properties:
         error: { type: string }
       required: [error]
 
-webhooks:
+x-webhooks:
   invoicePaid:
     post:
       summary: Invoice settled (optional outbound webhook)

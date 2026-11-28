@@ -535,6 +535,16 @@ func (p *Postgres) CountAssetsByMerchant(ctx context.Context, merchantID string)
 	return n, err
 }
 
+func (p *Postgres) DeleteAsset(ctx context.Context, id, merchantID string) (bool, error) {
+	ctx, cancel := p.bctx(ctx)
+	defer cancel()
+	tag, err := p.pool.Exec(ctx, `DELETE FROM assets WHERE id=$1 AND merchant_id=$2`, id, merchantID)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 func (p *Postgres) GetAsset(ctx context.Context, id string) (Asset, bool, error) {
 	ctx, cancel := p.bctx(ctx)
 	defer cancel()

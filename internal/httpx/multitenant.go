@@ -53,6 +53,7 @@ func (a *api) mtRoutes(mux *http.ServeMux) {
 	mux.Handle("DELETE /v1/keys/{id}", a.session(a.revokeKey))
 	mux.Handle("GET /v1/invoices", a.session(a.listInvoices))
 	mux.Handle("POST /v1/assets", a.session(a.uploadAsset))
+	mux.Handle("DELETE /v1/assets/{id}", a.session(a.deleteAsset))
 }
 
 // session wraps a control-plane handler so it requires a valid merchant session
@@ -721,6 +722,21 @@ func (a *api) uploadAsset(w http.ResponseWriter, r *http.Request, claims auth.Cl
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"url": "/v1/asset/" + id})
+}
+
+// deleteAsset removes one of the merchant's uploaded link images, freeing a slot
+// under the per-merchant asset cap (the 409 on upload points users here).
+func (a *api) deleteAsset(w http.ResponseWriter, r *http.Request, claims auth.Claims) {
+	ok, err := a.s.Tenant.DeleteAsset(r.Context(), r.PathValue("id"), claims.MerchantID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if !ok {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
 // getAsset serves a stored image (public, long-cached). A restrictive CSP + nosniff
