@@ -18,6 +18,11 @@ import (
 // goroutines/connections and starve the host.
 const maxConcurrentDeliveries = 64
 
+// maxPerFanout bounds how many endpoints of ONE gateway deliver concurrently, so a
+// merchant with many slow endpoints cannot occupy the whole global pool and starve
+// every other tenant's settlement notifications.
+const maxPerFanout = 4
+
 // WebhookRouter satisfies service.Webhook (Fire(inv)) so the settlement call site is
 // unchanged, but it fans a settled invoice out to its gateway's own active webhook
 // endpoints — each signed with that endpoint's secret — and records every delivery
@@ -78,17 +83,25 @@ func (r *WebhookRouter) fanout(inv store.Invoice) {
 	// so one slow endpoint never delays the others, and the whole fan-out is capped by
 	// ctx so it can't outlive a reasonable window.
 	var wg sync.WaitGroup
+	fanSem := make(chan struct{}, maxPerFanout)
 	for _, ep := range eps {
+		select {
+		case fanSem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		}
 		select {
 		case r.sem <- struct{}{}:
 		case <-ctx.Done():
+			<-fanSem
 			wg.Wait()
 			return
 		}
 		wg.Add(1)
 		go func(ep store.WebhookEndpoint) {
 			defer wg.Done()
-			defer func() { <-r.sem }()
+			defer func() { <-r.sem; <-fanSem }()
 			secret := ep.Secret
 			if len(r.secretKey) == 32 {
 				plain, err := secure.Open(r.secretKey, ep.Secret)

@@ -318,3 +318,77 @@ func TestPollBudgetRotatesAddresses(t *testing.T) {
 		}
 	}
 }
+
+// feeVerifier settles the main transfer and answers the fee check independently.
+type feeVerifier struct {
+	paid bool
+	hash string
+}
+
+func (f feeVerifier) Verify(store.Invoice) (bool, string, error) { return true, "main-tx", nil }
+func (f feeVerifier) VerifyFee(store.Invoice) (bool, string, error) {
+	return f.paid, f.hash, nil
+}
+
+func TestFeeSnapshotAndVerification(t *testing.T) {
+	var pay, fee tonaddr.Address
+	pay.Hash[0] = 0x51
+	fee.Hash[0] = 0x52
+	st := newMem(t)
+	svc := New(st, feeVerifier{paid: true, hash: "fee-tx"}, pay.String(), time.Hour, nil)
+	svc.SetFee(150, fee.String()) // 1.5%
+	if bps, wallet := svc.Fee(); bps != 150 || wallet != fee.String() {
+		t.Fatalf("fee config not applied: bps=%d wallet=%q", bps, wallet)
+	}
+	inv, err := svc.CreateInvoice("", 2_000_000_000, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := int64(30_000_000); inv.FeeNano != want {
+		t.Fatalf("feeNano = %d, want %d", inv.FeeNano, want)
+	}
+	if inv.FeeWallet != fee.String() || inv.FeeStatus != store.FeeRequired {
+		t.Fatalf("fee snapshot: wallet=%q status=%q", inv.FeeWallet, inv.FeeStatus)
+	}
+	got, err := svc.CheckStatus(inv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != store.StatusPaid || got.FeeStatus != store.FeePaid || got.FeeTxHash != "fee-tx" {
+		t.Fatalf("settlement fee result: status=%q fee=%q tx=%q", got.Status, got.FeeStatus, got.FeeTxHash)
+	}
+	if stored, ok := st.GetInvoice(inv.ID); !ok || stored.FeeStatus != store.FeePaid {
+		t.Fatalf("fee status not persisted: %+v", stored)
+	}
+}
+
+func TestFeeUnpaidStillSettlesMerchant(t *testing.T) {
+	var pay, fee tonaddr.Address
+	pay.Hash[0] = 0x53
+	fee.Hash[0] = 0x54
+	st := newMem(t)
+	svc := New(st, feeVerifier{paid: false}, pay.String(), time.Hour, nil)
+	svc.SetFee(100, fee.String())
+	inv, err := svc.CreateInvoice("", 1_000_000_000, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.CheckStatus(inv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != store.StatusPaid {
+		t.Fatalf("merchant payment must not be blocked by a missing fee; status=%q", got.Status)
+	}
+	if got.FeeStatus != store.FeeUnpaid {
+		t.Fatalf("fee status = %q, want unpaid", got.FeeStatus)
+	}
+}
+
+func TestFeeDisabledOnInvalidWallet(t *testing.T) {
+	svc := New(newMem(t), fakeVerifier{paid: true}, "UQpay", time.Hour, nil)
+	svc.SetFee(150, "not-an-address")
+	if bps, wallet := svc.Fee(); bps != 0 || wallet != "" {
+		t.Fatalf("invalid fee wallet must disable the fee, got bps=%d wallet=%q", bps, wallet)
+	}
+}

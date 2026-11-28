@@ -127,6 +127,10 @@ CREATE TABLE IF NOT EXISTS invoices (
 -- tenantSchemaSQL / MigrateTenant) since only that mode populates them.
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS merchant_id text;
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS gateway_id text;
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS fee_nano bigint NOT NULL DEFAULT 0;
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS fee_wallet text NOT NULL DEFAULT '';
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS fee_status text NOT NULL DEFAULT '';
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS fee_tx_hash text NOT NULL DEFAULT '';
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS idem_key text;
 CREATE INDEX IF NOT EXISTS invoices_status ON invoices(status);
 -- A memo must be unique per receiving address: it is the per-invoice key the
@@ -273,14 +277,14 @@ CREATE INDEX IF NOT EXISTS invoices_gateway_created  ON invoices(gateway_id, cre
 CREATE UNIQUE INDEX IF NOT EXISTS invoices_merchant_idem ON invoices(merchant_id, idem_key)    WHERE idem_key IS NOT NULL;
 `
 
-const invoiceCols = `id,pay_to,memo,amount_nano,currency,status,tx_hash,metadata,created_at,paid_at,expires_at,merchant_id,gateway_id`
+const invoiceCols = `id,pay_to,memo,amount_nano,currency,status,tx_hash,metadata,created_at,paid_at,expires_at,merchant_id,gateway_id,fee_nano,fee_wallet,fee_status,fee_tx_hash`
 
 func scanInvoice(s scanner) (Invoice, error) {
 	var inv Invoice
 	var meta []byte
 	var paid, expires *time.Time
 	var merchantID, gatewayID *string // nullable: NULL in single-tenant mode
-	if err := s.Scan(&inv.ID, &inv.PayTo, &inv.Memo, &inv.AmountNano, &inv.Currency, &inv.Status, &inv.TxHash, &meta, &inv.CreatedAt, &paid, &expires, &merchantID, &gatewayID); err != nil {
+	if err := s.Scan(&inv.ID, &inv.PayTo, &inv.Memo, &inv.AmountNano, &inv.Currency, &inv.Status, &inv.TxHash, &meta, &inv.CreatedAt, &paid, &expires, &merchantID, &gatewayID, &inv.FeeNano, &inv.FeeWallet, &inv.FeeStatus, &inv.FeeTxHash); err != nil {
 		return Invoice{}, err
 	}
 	if len(meta) > 0 {
@@ -316,9 +320,9 @@ func (p *Postgres) CreateInvoice(inv Invoice) error {
 	ctx, cancel := opCtx()
 	defer cancel()
 	_, err := p.pool.Exec(ctx, `
-INSERT INTO invoices (id,pay_to,memo,amount_nano,currency,status,tx_hash,metadata,created_at,paid_at,expires_at,merchant_id,gateway_id)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-		inv.ID, inv.PayTo, inv.Memo, inv.AmountNano, inv.Currency, inv.Status, inv.TxHash, metaJSON(inv.Metadata), inv.CreatedAt, nt(inv.PaidAt), nt(inv.ExpiresAt), ns(inv.MerchantID), ns(inv.GatewayID))
+INSERT INTO invoices (id,pay_to,memo,amount_nano,currency,status,tx_hash,metadata,created_at,paid_at,expires_at,merchant_id,gateway_id,fee_nano,fee_wallet,fee_status,fee_tx_hash)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+		inv.ID, inv.PayTo, inv.Memo, inv.AmountNano, inv.Currency, inv.Status, inv.TxHash, metaJSON(inv.Metadata), inv.CreatedAt, nt(inv.PaidAt), nt(inv.ExpiresAt), ns(inv.MerchantID), ns(inv.GatewayID), inv.FeeNano, inv.FeeWallet, inv.FeeStatus, inv.FeeTxHash)
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" { // unique_violation
 		return ErrMemoExists
@@ -355,6 +359,34 @@ func (p *Postgres) ListInvoices() []Invoice {
 		}
 	}
 	return out
+}
+
+func (p *Postgres) SetInvoiceFee(id, status, txHash string) error {
+	ctx, cancel := opCtx()
+	defer cancel()
+	_, err := p.pool.Exec(ctx, `UPDATE invoices SET fee_status=$2, fee_tx_hash=$3 WHERE id=$1`, id, status, txHash)
+	return err
+}
+
+// ListPendingErr is ListPending with the error surfaced, so the poller can tell a
+// database outage apart from an empty queue.
+func (p *Postgres) ListPendingErr() ([]Invoice, error) {
+	ctx, cancel := opCtx()
+	defer cancel()
+	rows, err := p.pool.Query(ctx, `SELECT `+invoiceCols+` FROM invoices WHERE status='pending' ORDER BY created_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Invoice{}
+	for rows.Next() {
+		inv, err := scanInvoice(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, inv)
+	}
+	return out, rows.Err()
 }
 
 func (p *Postgres) ListPending() []Invoice {

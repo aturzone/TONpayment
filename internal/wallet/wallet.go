@@ -17,6 +17,12 @@ type Verifier interface {
 	Verify(inv store.Invoice) (paid bool, txHash string, err error)
 }
 
+// FeeVerifier is the optional capability used to confirm the platform-fee transfer
+// that accompanies an invoice (same memo, sent to the platform fee wallet).
+type FeeVerifier interface {
+	VerifyFee(inv store.Invoice) (paid bool, txHash string, err error)
+}
+
 // AddrResult is the outcome of verifying one invoice during a batched, per-address
 // poll. It pairs the input invoice with its verdict so the caller can settle the
 // paid ones.

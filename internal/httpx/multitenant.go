@@ -355,6 +355,11 @@ func (a *api) createWebhook(w http.ResponseWriter, r *http.Request, claims auth.
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Bound the fan-out: each endpoint costs a goroutine/connection per settlement.
+	if eps, err := a.s.Tenant.ListWebhookEndpoints(r.Context(), g.ID); err == nil && len(eps) >= 5 {
+		writeError(w, http.StatusConflict, "a link can have at most 5 webhook endpoints")
+		return
+	}
 	secret := in.Secret
 	if secret == "" {
 		secret = randSecret()
@@ -506,7 +511,12 @@ func (a *api) checkout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if cfg, err := a.s.Tenant.GetPlatformConfig(r.Context()); err == nil {
-		resp["fee"] = map[string]any{"feeBps": cfg.FeeBps, "feeWallet": cfg.FeeWallet}
+		resp["fee"] = map[string]any{
+			"feeBps":    cfg.FeeBps,
+			"feeWallet": cfg.FeeWallet,
+			// Server-computed for THIS invoice, so the client never does fee math.
+			"feeNano": inv.FeeNano,
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

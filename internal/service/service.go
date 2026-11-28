@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"sync"
 	"time"
@@ -54,6 +55,9 @@ type Service struct {
 	pollMu     sync.Mutex
 	pollMax    int
 	pollCursor int
+	// Platform fee snapshot applied to new invoices (multi-tenant). 0 = no fee.
+	feeBps    int
+	feeWallet string
 }
 
 // SetNetwork sets whether payTo addresses must be testnet (default: mainnet).
@@ -75,6 +79,44 @@ func New(st store.Store, v wallet.Verifier, defaultPayTo string, defaultTTL time
 // checked on-chain (so a payment that landed just before expiry still settles).
 // Past the grace, expiry is final and the poller stops spending toncenter calls on
 // the invoice. 0 keeps the default 1h; a negative value disables the cutoff.
+// SetFee configures the platform fee applied to new invoices: bps basis points paid
+// to wallet, with the invoice memo as the transfer comment. An invalid wallet or an
+// out-of-range rate disables the fee instead of minting invoices nobody can settle.
+func (s *Service) SetFee(bps int, wallet string) {
+	if bps < 0 || bps > 1000 {
+		bps = 0
+	}
+	if wallet != "" {
+		if w, err := tonaddr.Canonical(wallet, s.testnet); err == nil {
+			wallet = w
+		} else {
+			bps, wallet = 0, ""
+		}
+	}
+	if bps > 0 && wallet == "" {
+		bps = 0
+	}
+	s.feeBps, s.feeWallet = bps, wallet
+}
+
+// Fee returns the configured platform fee snapshot (bps, wallet).
+func (s *Service) Fee() (int, string) { return s.feeBps, s.feeWallet }
+
+// feeFor computes the fee for an amount from the snapshot; 0 disables it.
+func (s *Service) feeFor(amountNano int64) (int64, string) {
+	if s.feeBps <= 0 || s.feeWallet == "" || amountNano <= 0 {
+		return 0, ""
+	}
+	fee := amountNano * int64(s.feeBps) / 10000
+	if fee <= 0 {
+		return 0, ""
+	}
+	if fee > amountNano {
+		fee = amountNano
+	}
+	return fee, s.feeWallet
+}
+
 // SetPollBudget caps the distinct addresses verified per poll tick (0 = unlimited)
 // and advances through them round-robin across ticks.
 func (s *Service) SetPollBudget(maxAddresses int) {
@@ -219,6 +261,7 @@ func (s *Service) create(addr string, amountNano int64, ttl time.Duration, metad
 		ttl = s.maxTTL
 	}
 	now := time.Now().UTC()
+	feeNano, feeWallet := s.feeFor(amountNano)
 	inv := store.Invoice{
 		PayTo:      addr,
 		AmountNano: amountNano,
@@ -229,6 +272,11 @@ func (s *Service) create(addr string, amountNano int64, ttl time.Duration, metad
 		ExpiresAt:  now.Add(ttl),
 		MerchantID: merchantID,
 		GatewayID:  gatewayID,
+		FeeNano:    feeNano,
+		FeeWallet:  feeWallet,
+	}
+	if feeNano > 0 {
+		inv.FeeStatus = store.FeeRequired
 	}
 	// Allocate a unique (PayTo, Memo). The store rejects a duplicate memo, so the
 	// uniqueness the verifier relies on is a hard guarantee, not a probability.
@@ -277,7 +325,13 @@ func (s *Service) ListPending() []store.Invoice { return s.st.ListPending() }
 // overlaps local settle work. A verifier that is not batch-capable (the dev mock)
 // is polled per invoice. ctx cancellation stops the sweep promptly.
 func (s *Service) CheckPending(ctx context.Context, concurrency int) {
-	pending := s.st.ListPending()
+	pending, err := s.listPendingForPoll()
+	if err != nil {
+		// A database outage must be visible: before this, ListPending swallowed the
+		// error and the poller idled silently while invoices stopped settling.
+		log.Printf("poller: listing pending invoices: %v", err)
+		return
+	}
 	if len(pending) == 0 {
 		return
 	}
@@ -315,6 +369,14 @@ func (s *Service) CheckPending(ctx context.Context, concurrency int) {
 		}(addr, byAddr[addr])
 	}
 	wg.Wait()
+}
+
+// listPendingForPoll uses the store's error-reporting variant when available.
+func (s *Service) listPendingForPoll() ([]store.Invoice, error) {
+	if pl, ok := s.st.(store.PendingLister); ok {
+		return pl.ListPendingErr()
+	}
+	return s.st.ListPending(), nil
 }
 
 // rotatePollOrder bounds and rotates the per-tick address set. Without it one
@@ -419,10 +481,34 @@ func (s *Service) settle(inv store.Invoice, txHash string) (store.Invoice, error
 	inv.Status = store.StatusPaid
 	inv.TxHash = txHash
 	inv.PaidAt = now
+	s.applyFee(&inv)
 	if s.webhook != nil {
 		s.webhook.Fire(inv) // only the claim winner reaches here -> fires exactly once
 	}
 	return inv, nil
+}
+
+// applyFee checks the platform-fee leg once at settlement and records the outcome.
+// The invoice is already paid to the merchant at this point, so a missing fee never
+// blocks the merchant's money — it is recorded as `unpaid` for reconciliation.
+func (s *Service) applyFee(inv *store.Invoice) {
+	if inv.FeeNano <= 0 || inv.FeeWallet == "" {
+		return
+	}
+	status, tx := store.FeeUnknown, ""
+	if fv, ok := s.verifier.(wallet.FeeVerifier); ok {
+		if paid, hash, err := fv.VerifyFee(*inv); err == nil {
+			if paid {
+				status, tx = store.FeePaid, hash
+			} else {
+				status = store.FeeUnpaid
+			}
+		}
+	}
+	if err := s.st.SetInvoiceFee(inv.ID, status, tx); err != nil {
+		log.Printf("invoice %s: record fee status: %v", inv.ID, err)
+	}
+	inv.FeeStatus, inv.FeeTxHash = status, tx
 }
 
 // expire marks an overdue, still-pending invoice expired (atomic claim-once).

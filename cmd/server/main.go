@@ -155,6 +155,16 @@ func main() {
 	svc.SetLimits(cfg.MaxTTL, cfg.MaxPending, cfg.MaxPendingPerAddr)
 	svc.SetPollBudget(cfg.PollMaxAddresses)
 	svc.SetNetwork(cfg.IsTestnet())
+	if pg != nil {
+		if pc, err := pg.GetPlatformConfig(context.Background()); err == nil && pc.FeeBps > 0 {
+			svc.SetFee(pc.FeeBps, pc.FeeWallet)
+			if bps, wallet := svc.Fee(); bps > 0 {
+				log.Printf("payments: platform fee %d bps -> %s", bps, wallet)
+			} else {
+				log.Printf("WARNING: platform fee %d bps is misconfigured (wallet %q); fee disabled", pc.FeeBps, pc.FeeWallet)
+			}
+		}
+	}
 	log.Printf("limits: maxTTL=%s maxPending=%d maxPendingPerAddress=%d (0 = unlimited); network=%s", cfg.MaxTTL, cfg.MaxPending, cfg.MaxPendingPerAddr, cfg.Network)
 
 	// Assemble HTTP services. Multi-tenant adds ton_proof sign-in, the control plane,

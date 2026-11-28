@@ -169,3 +169,25 @@ func TestTonVerifierPagesPastTheFirstWindow(t *testing.T) {
 		t.Fatalf("expected 2 page requests, got %d", pages)
 	}
 }
+
+// TestTonVerifierVerifiesFeeTransfer: the platform fee is a second transfer to the
+// fee wallet with the same memo; it must match by memo+amount like the main leg.
+func TestTonVerifierVerifiesFeeTransfer(t *testing.T) {
+	var fee tonaddr.Address
+	fee.Hash[0] = 0x61
+	created := time.Now()
+	body := fmt.Sprintf(`{"ok":true,"result":[{"utime":%d,"transaction_id":{"hash":"FEEHASH"},"in_msg":{"destination":%q,"value":"30000000","message":"TON-abc"}}]}`,
+		created.Unix(), fee.String())
+	v := NewTonVerifier("x", "", clientReturning(body))
+	inv := store.Invoice{FeeWallet: fee.String(), FeeNano: 30_000_000, Memo: "TON-abc", CreatedAt: created}
+	paid, hash, err := v.VerifyFee(inv)
+	if err != nil || !paid || hash != "FEEHASH" {
+		t.Fatalf("fee verification: paid=%v hash=%q err=%v", paid, hash, err)
+	}
+	// A missing/short fee transfer is reported as not paid.
+	short := NewTonVerifier("x", "", clientReturning(
+		fmt.Sprintf(`{"ok":true,"result":[{"utime":%d,"transaction_id":{"hash":"H"},"in_msg":{"destination":%q,"value":"1000","message":"TON-abc"}}]}`, created.Unix(), fee.String())))
+	if paid, _, _ := short.VerifyFee(inv); paid {
+		t.Fatal("underpaid fee must not count as paid")
+	}
+}

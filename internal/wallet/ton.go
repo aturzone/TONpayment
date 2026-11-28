@@ -276,6 +276,28 @@ func (v *TonVerifier) Verify(inv store.Invoice) (bool, string, error) {
 	return paid, hash, nil
 }
 
+// VerifyFee confirms the platform-fee leg of an invoice: a transfer of at least
+// FeeNano to FeeWallet carrying the invoice's memo. It is only called when a fee
+// snapshot exists, so the extra upstream read happens once per settled fee invoice.
+func (v *TonVerifier) VerifyFee(inv store.Invoice) (bool, string, error) {
+	if inv.FeeNano <= 0 || inv.FeeWallet == "" {
+		return true, "", nil
+	}
+	since := int64(0)
+	if !inv.CreatedAt.IsZero() {
+		since = inv.CreatedAt.Add(-time.Hour).Unix()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	txs, err := v.fetchTransactions(ctx, inv.FeeWallet, since)
+	if err != nil {
+		return false, "", err
+	}
+	fee := store.Invoice{PayTo: inv.FeeWallet, Memo: inv.Memo, AmountNano: inv.FeeNano, CreatedAt: inv.CreatedAt}
+	paid, hash := matchInvoice(fee, txs)
+	return paid, hash, nil
+}
+
 // VerifyAddress resolves every invoice that shares payTo with a single upstream
 // read — the poller's batched hot path. One transaction list is matched against
 // all invoices in memory, so N invoices on one merchant wallet cost ONE toncenter

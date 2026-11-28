@@ -153,6 +153,27 @@ func (m *Memory) ClaimInvoiceForSettlement(id, txHash string, paidAt time.Time) 
 	return true, nil
 }
 
+func (m *Memory) SetInvoiceFee(id, status, txHash string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.invoices[id]
+	if !ok {
+		return nil
+	}
+	updated := cur
+	updated.FeeStatus = status
+	updated.FeeTxHash = txHash
+	m.invoices[id] = updated
+	if err := m.persist(); err != nil {
+		m.invoices[id] = cur
+		return err
+	}
+	return nil
+}
+
+// ListPendingErr satisfies PendingLister; the in-memory store cannot fail.
+func (m *Memory) ListPendingErr() ([]Invoice, error) { return m.ListPending(), nil }
+
 func (m *Memory) PendingCounts(payTo string) (int, int, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
