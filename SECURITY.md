@@ -42,15 +42,33 @@ A transaction returned by toncenter `getTransactions(archival)` is already in a
 committed masterchain block. TON has deterministic finality, so there is no
 probabilistic "0-conf" reorg window to wait out.
 
-## Verification scope (known limitation)
+## Verification scope
 
-The verifier reads the receiving address's most recent **~30 incoming
-transactions** from toncenter and matches by memo + amount. On a high-traffic
-*shared* receiving address, a genuine payment could be pushed out of that window
-before it is observed. Because each memo is unique per receiving address (enforced
-by the store), this can only ever cause a **missed** match (the invoice stays
-`pending`), never a wrong or duplicate credit. Mitigate by polling frequently
-and/or using a dedicated receiving address per integration.
+The verifier pages back through the receiving address's incoming transactions
+(up to 500 per check, stopping once it passes the oldest invoice's creation
+time) and matches by memo + amount. A payment older than the window on an
+extremely busy shared address can still be missed; because each memo is unique
+per receiving address (enforced by the store), this can only ever cause a
+**missed** match (the invoice stays `pending`), never a wrong or duplicate credit.
+Use a dedicated receiving address per integration — the hosted platform gives
+every merchant their own wallet for exactly this reason.
+
+A transfer that the receiving account **bounces back** (an uninitialized or
+wrong contract) is not credited: toncenter v2 does not expose the bounce flag, so
+the verifier recognises the refund shape (an out message back to the payer, with
+no comment, returning essentially the whole value) and ignores it. The hosted
+platform additionally canonicalizes every receiving wallet to its non-bounceable
+(`UQ…`) form, so a wallet payment cannot bounce in the first place.
+
+## Abuse bounds
+
+The public surface has a per-client-IP token bucket and, for unauthenticated
+donation invoices, per-IP and per-link quotas. Behind a reverse proxy set
+`TON_TRUST_PROXY=true` **only** when that proxy overwrites `X-Real-IP` (nginx
+does) and appends the real peer to `X-Forwarded-For`; the limiter trusts
+`X-Real-IP` and the last XFF hop, never the client-supplied left-most value.
+Expired invoices are still verified for a grace period so a late payment
+settles, then expire without further chain reads.
 
 ## Payment semantics & caveats
 

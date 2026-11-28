@@ -51,7 +51,7 @@ paths:
                   metadata: { orderId: abc-123 }
               perRequestAddress:
                 value:
-                  payTo: UQDrjaLahLkMB-hMCmkzOyBuHJ139ZUYmPHu6RRBKnbdLM5o
+                  payTo: UQCD39VS5jxnN3zvX1if8O5_UJ7-WmSPYFPmkB_TNcA1z31S
                   amountNano: 1000000000
       responses:
         '201':
@@ -217,7 +217,7 @@ components:
             Receiving TON address for this invoice (raw `0:…` or user-friendly
             `EQ…`/`UQ…`). Validated and canonicalized. Optional only if the server
             has a default TON_RECEIVING_ADDRESS configured.
-          example: UQDrjaLahLkMB-hMCmkzOyBuHJ139ZUYmPHu6RRBKnbdLM5o
+          example: UQCD39VS5jxnN3zvX1if8O5_UJ7-WmSPYFPmkB_TNcA1z31S
         amountNano:
           type: integer
           format: int64

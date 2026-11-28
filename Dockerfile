@@ -10,7 +10,7 @@ RUN go mod download
 COPY . ./
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/server ./cmd/server
 
-FROM alpine:3.20
+FROM alpine:3.24
 # ca-certificates: outbound HTTPS to toncenter + webhook endpoints.
 RUN apk add --no-cache wget ca-certificates && adduser -D -u 10001 app
 WORKDIR /app

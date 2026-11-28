@@ -1,26 +1,28 @@
 name: Deploy
 
-# Ships the engine to production AFTER the CI workflow passes on main, so only green
-# commits reach the server. Also runnable on demand. The job SSHes to the host,
-# fast-forwards the checkout to the built commit, and rebuilds the compose stack —
-# then waits for /readyz before declaring success.
+# Deploys an already-CI-green commit to the production host, using the same
+# backup/rollback/smoke script a human would run. Deliberately manual: production
+# is a payments service, so a deploy is a decision, not a side effect of a push.
 #
-# Required repository secrets (Settings → Secrets and variables → Actions):
-#   DEPLOY_HOST      production host / IP
-#   DEPLOY_PORT      SSH port
-#   DEPLOY_USER      SSH user
-#   DEPLOY_SSH_KEY   private key (PEM) whose public half is in the host authorized_keys
-#
-# One-time server setup (gives `git reset` a remote to track; .env stays untracked):
-#   git clone https://github.com/aturzone/TONpayment /opt/tonpayment
-#   cp /opt/tonpayment/.env.prod.example /opt/tonpayment/.env   # then fill in secrets
-
+# Required repository secrets (Settings -> Secrets and variables -> Actions):
+#   DEPLOY_HOST / DEPLOY_PORT / DEPLOY_USER / DEPLOY_SSH_KEY / DEPLOY_KNOWN_HOSTS
+# Required repository variable: DEPLOY_ENABLED=true
 on:
-  workflow_run:
-    workflows: ["CI"]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit, branch or tag to deploy (default: main)"
+        required: false
+        default: main
+      target:
+        description: "What to deploy"
+        required: true
+        default: all
+        type: choice
+        options: [engine, web, all]
+
+permissions:
+  contents: read
 
 concurrency:
   group: deploy-prod
@@ -28,36 +30,49 @@ concurrency:
 
 jobs:
   deploy:
-    # Dormant until you set repo variable DEPLOY_ENABLED=true (after adding the
-    # DEPLOY_* secrets and the one-time server setup), so pushes don't fail red
-    # before the pipeline is wired. Manual runs deploy as-is; automatic runs only
-    # after CI succeeded.
-    if: ${{ vars.DEPLOY_ENABLED == 'true' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') }}
+    if: ${{ vars.DEPLOY_ENABLED == 'true' }}
     runs-on: ubuntu-latest
+    environment: production
     steps:
-      - name: Deploy over SSH
-        uses: appleboy/ssh-action@v1.2.0
+      - uses: actions/checkout@v4
         with:
-          host: ${{ secrets.DEPLOY_HOST }}
-          port: ${{ secrets.DEPLOY_PORT }}
-          username: ${{ secrets.DEPLOY_USER }}
-          key: ${{ secrets.DEPLOY_SSH_KEY }}
-          script_stop: true
-          script: |
-            set -euo pipefail
-            cd /opt/tonpayment
-            git fetch --all --prune
-            git reset --hard origin/main
-            docker compose -f docker-compose.prod.yml up -d --build
-            docker image prune -f
-            # Confirm the new container actually became ready before reporting success.
-            for i in $(seq 1 20); do
-              if docker exec tonpay-api wget -qO- http://localhost:8080/readyz >/dev/null 2>&1; then
-                echo "deploy: tonpay-api is ready"
-                exit 0
-              fi
-              sleep 3
-            done
-            echo "deploy: tonpay-api did not become ready in time" >&2
-            docker compose -f docker-compose.prod.yml logs --tail=50 tonpay-api >&2
-            exit 1
+          ref: ${{ inputs.ref }}
+
+      - name: Resolve commit
+        id: rev
+        run: echo "sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Load deploy key
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.DEPLOY_SSH_KEY }}
+
+      - name: Pin the host key (no trust-on-first-use)
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          test -s ~/.ssh/known_hosts || { echo "DEPLOY_KNOWN_HOSTS is empty"; exit 1; }
+
+      - name: Ship the engine source
+        if: ${{ inputs.target == 'engine' || inputs.target == 'all' }}
+        run: |
+          rsync -az --delete --omit-dir-times \
+            --exclude='.env' --exclude='.security/' --exclude='.claude/' --exclude='data/' \
+            --exclude='.git/' \
+            -e "ssh -p ${{ secrets.DEPLOY_PORT }}" \
+            ./ "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:/opt/tonpayment/"
+
+      - name: Ship the web source
+        if: ${{ inputs.target == 'web' || inputs.target == 'all' }}
+        run: |
+          rsync -az --delete --omit-dir-times \
+            --exclude='.env' --exclude='node_modules/' --exclude='.next/' --exclude='.git/' \
+            -e "ssh -p ${{ secrets.DEPLOY_PORT }}" \
+            TONpaymentWEB/platform/ "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:/opt/tonpayment-web/"
+
+      - name: Backup, build, start and smoke-test
+        run: |
+          ssh -p "${{ secrets.DEPLOY_PORT }}" \
+            "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" \
+            "/opt/tonpayment/scripts/deploy-prod.sh ${{ steps.rev.outputs.sha }} ${{ inputs.target }}"

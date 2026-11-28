@@ -101,6 +101,39 @@ the same transfer (same `address`, `amount`, and `text`/payload as the deeplink)
 Either way, your backend just polls `GET /v1/invoices/{id}/status` (or receives
 the webhook) and reacts when `status` becomes `paid`.
 
+## Running the hosted platform (multi-tenant)
+
+The same binary also powers the hosted gateway at tonpayment.net: merchants sign
+in with a TON wallet (ton_proof), create a donation link or payment gateway on
+their own wallet, and can call the REST API with a per-merchant key. Multi-tenant
+mode is opt-in and needs Postgres:
+
+```sh
+export TON_MULTITENANT=1 TON_ENV=prod
+export TON_DATABASE_URL=postgres://user:pass@host:5432/tonpayment
+export TON_SESSION_SECRET="$(openssl rand -base64 48)"   # 32+ bytes
+export TON_AUTH_DOMAINS=tonpayment.net                    # ton_proof domain allow-list
+./server
+```
+
+It adds `/v1/auth/{challenge,verify}`, `/v1/me`, `/v1/gateways[/{id}]`,
+`/v1/gateways/{id}/webhooks`, `/v1/keys`, `/v1/link/{slug}`, `/v1/donate/{slug}`,
+`/v1/checkout/{id}[/qr]`, `/v1/assets`, `/v1/fee` and `GET /version`; the
+single-tenant `/v1/invoices` API above keeps working. In multi-tenant mode the
+invoice endpoints require the **merchant API key** for reads as well as writes
+(`Authorization: Bearer <key>` or `X-API-Key`), and a create must name a
+`gatewayId` the caller owns. Webhook bodies are the stored invoice (id, payTo,
+memo, amountNano, status, txHash, metadata, timestamps) signed with
+`X-Signature: sha256=<hex HMAC-SHA256(secret, body)>` — they do not include the
+derived `deeplink`/`qr` fields returned by the API.
+
+Production deployment is scripted: `scripts/deploy-prod.sh <version> engine|web|all`
+takes a database backup, tags the running images for rollback, rebuilds, waits
+for `/readyz` and smoke-tests `/version`, while `scripts/rollback-prod.sh <tag>`
+and `scripts/backup-prod.sh` handle rollback and nightly verified backups. See
+`docker-compose.prod.yml` for the service layout (API and Postgres on a private
+network; the API publishes only on `127.0.0.1` behind the host proxy).
+
 ## API
 
 Base path `/v1`. All responses are JSON except the QR (PNG). CORS origins are
