@@ -19,6 +19,26 @@ check public_web    https://tonpayment.net/healthz
 check public_api    https://tonpayment.net/v1/fee
 disk="$(df --output=pcent / | tail -1 | tr -dc '0-9')"
 [ "${disk:-0}" -lt 90 ] || fail="$fail disk=${disk}%"
+
+# TLS certificate expiry (Let's Encrypt renews ~30 days out; 14 days means renewal
+# has been failing for a while).
+cert_days=""
+if [ -r /etc/letsencrypt/live/tonpayment.net/cert.pem ]; then
+  end="$(openssl x509 -in /etc/letsencrypt/live/tonpayment.net/cert.pem -noout -enddate 2>/dev/null | cut -d= -f2)"
+  if [ -n "$end" ]; then
+    cert_days="$(( ( $(date -d "$end" +%s) - $(date +%s) ) / 86400 ))"
+    [ "$cert_days" -ge 14 ] || fail="$fail tls_expiry=${cert_days}d"
+  fi
+fi
+
+# Nightly backup freshness: a missed/stale backup is a silent disaster.
+latest_backup="$(ls -1d /root/backups/tonpayment/nightly-* 2>/dev/null | tail -1 || true)"
+backup_age=""
+if [ -n "$latest_backup" ] && [ -n "$(find "$latest_backup" -name db.sql.gz -mmin -2160 2>/dev/null)" ]; then
+  backup_age="$(( ( $(date +%s) - $(stat -c %Y "$latest_backup/db.sql.gz") ) / 3600 ))h"
+else
+  fail="$fail backup_stale"
+fi
 state="$(cat "$STATE_FILE" 2>/dev/null || echo ok)"
 alert() {
   # shellcheck disable=SC1091
@@ -42,7 +62,7 @@ if [ -n "$fail" ]; then
     alert "🚨 TONpayment health check failing:${fail} (host $(hostname))"
   fi
 else
-  echo "$now ok disk=${disk}%"
+  echo "$now ok disk=${disk}% tls=${cert_days:-?}d backup_age=${backup_age:-?}"
   if [ "$state" = "fail" ]; then
     echo ok > "$STATE_FILE"
     alert "✅ TONpayment health check recovered (host $(hostname))"
