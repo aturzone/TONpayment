@@ -114,8 +114,8 @@ func TestEnrollmentHappyPath(t *testing.T) {
 	ctx := context.Background()
 	const uid = 42
 
-	// A stranger's first text → share-phone prompt.
-	r := a.HandleDM(ctx, uid, "/start", "", 0)
+	// Operator enrollment is explicit: /enroll → share-phone prompt.
+	r := a.HandleDM(ctx, uid, "/enroll", "", 0)
 	if !r.requestContact || r.text != replySharePhone {
 		t.Fatalf("expected share-phone prompt, got %+v", r)
 	}
@@ -249,5 +249,33 @@ func TestEnrolledUserGroupGateOnly(t *testing.T) {
 	a := newTestAuth(t, st)
 	if a.IsEnrolledAdmin(context.Background(), 0) {
 		t.Fatal("id 0 must never be authorized")
+	}
+}
+
+// TestPublicDMOffersAppMenu: this bot is also the public product bot, so a normal
+// user gets the Mini App menu instead of the admin enrollment prompt.
+func TestPublicDMOffersAppMenu(t *testing.T) {
+	st := newFakeAuthStore()
+	a := newTestAuth(t, st)
+	ctx := context.Background()
+
+	for _, cmd := range []string{"/start", "/menu", "/help", "/start@TONpaymentNETbot"} {
+		r := a.HandleDM(ctx, 900, cmd, "", 0)
+		if !r.menu || r.requestContact {
+			t.Fatalf("%q: menu=%v requestContact=%v (want menu)", cmd, r.menu, r.requestContact)
+		}
+		if !strings.Contains(r.text, "TONpayment") {
+			t.Fatalf("%q: menu text missing brand: %q", cmd, r.text)
+		}
+	}
+	// A normal message gets a pointer to the menu, not the admin keyboard.
+	r := a.HandleDM(ctx, 900, "hello", "", 0)
+	if r.menu || r.requestContact || r.text != replyPublicHelp {
+		t.Fatalf("plain text: %+v", r)
+	}
+	// Enrollment stays explicitly available to the operator.
+	r = a.HandleDM(ctx, 900, "/enroll", "", 0)
+	if !r.requestContact || r.text != replySharePhone {
+		t.Fatalf("/enroll: %+v", r)
 	}
 }

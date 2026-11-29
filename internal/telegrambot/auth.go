@@ -155,6 +155,23 @@ func (a *authService) VerifyFreshTOTP(ctx context.Context, telegramUserID int64,
 type dmReply struct {
 	text           string
 	requestContact bool
+	menu           bool // render the public web-app menu buttons
+}
+
+const replyPublicMenu = "🟦 <b>TONpayment</b>\n" +
+	"Accept TON (GRAM) payments and donations straight to your own wallet — non-custodial, funds never touch us.\n\n" +
+	"Create a donation link or a payment gateway in the app, or open a checkout link a merchant shared with you.\n\n" +
+	"Tap <b>Open TONpayment</b> below."
+
+const replyPublicHelp = "Tap /start to open TONpayment, or /enroll if you are the operator."
+
+// publicCommand normalizes /cmd@BotName and returns the bare slash command.
+func publicCommand(text string) string {
+	cmd := strings.ToLower(strings.TrimSpace(text))
+	if at := strings.IndexByte(cmd, '@'); at >= 0 {
+		cmd = cmd[:at]
+	}
+	return cmd
 }
 
 // HandleDM advances the enrollment state machine for one private-chat message.
@@ -188,9 +205,17 @@ func (a *authService) HandleDM(ctx context.Context, fromID int64, text string, c
 		return dmReply{text: replyAwaitingCode}
 	}
 
-	// A stranger (or the allow-listed owner before sharing): the ONLY path
-	// forward is sharing their phone. No capability hints beyond that.
-	return dmReply{text: replySharePhone, requestContact: true}
+	// A stranger: this bot is also the public product bot, so /start and friends
+	// open the app. Operator enrollment is explicitly /enroll, so a normal user is
+	// never shown the admin flow.
+	switch publicCommand(text) {
+	case "/start", "/menu", "/help":
+		return dmReply{text: replyPublicMenu, menu: true}
+	case "/enroll":
+		return dmReply{text: replySharePhone, requestContact: true}
+	default:
+		return dmReply{text: replyPublicHelp}
+	}
 }
 
 // handleContact verifies ownership + allow-list, then stages enrollment.

@@ -142,6 +142,7 @@ func main() {
 			AdminPhones:  cfg.TelegramAdminPhones,
 			ChatID:       cfg.TelegramChatID,
 			MasterSecret: cfg.SessionSecret,
+			AppURL:       cfg.AppURL,
 		}, pg)
 		if err != nil {
 			log.Fatalf("telegram bot: %v", err)

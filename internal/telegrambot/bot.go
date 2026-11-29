@@ -31,6 +31,7 @@ type Bot struct {
 	notifier  *notifier
 	envChatID int64 // optional TON_TELEGRAM_CHAT_ID pin; 0 = bind via /setup
 	username  string
+	appURL    string
 	startedAt time.Time
 	dmLimiter dmLimiter
 }
@@ -81,6 +82,8 @@ type Config struct {
 	AdminPhones  []string // allow-listed enrollment phone numbers (required)
 	ChatID       int64    // optional explicit admin group id (else /setup binds)
 	MasterSecret string   // at-rest encryption key source (TON_SESSION_SECRET)
+	// AppURL is the public web app origin used by the public DM menu buttons.
+	AppURL string
 }
 
 // New builds the bot. store must be the Postgres store (the bot requires
@@ -92,11 +95,16 @@ func New(cfg Config, st commandStore) (*Bot, error) {
 	}
 	c := newClient(cfg.Token)
 	n := newNotifier(c, st)
+	appURL := cfg.AppURL
+	if !strings.HasPrefix(appURL, "https://") {
+		appURL = "https://tonpayment.net"
+	}
 	b := &Bot{
 		client:    c,
 		store:     st,
 		notifier:  n,
 		envChatID: cfg.ChatID,
+		appURL:    strings.TrimRight(appURL, "/"),
 		startedAt: time.Now(),
 	}
 	b.auth = newAuthService(st, cipher, cfg.AdminPhones, n.Notify)
@@ -229,7 +237,11 @@ func (b *Bot) handleUpdate(ctx context.Context, u Update) {
 		reply := b.auth.HandleDM(ctx, msg.From.ID, msg.Text, phone, contactUID)
 		if reply.text != "" {
 			sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			if err := b.client.sendDM(sctx, msg.Chat.ID, reply.text, reply.requestContact); err != nil {
+			menuURL := ""
+			if reply.menu {
+				menuURL = b.appURL
+			}
+			if err := b.client.sendDM(sctx, msg.Chat.ID, reply.text, reply.requestContact, menuURL); err != nil {
 				log.Printf("telegrambot: DM reply failed: %v", err)
 			}
 			cancel()

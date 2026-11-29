@@ -107,6 +107,9 @@ type Config struct {
 	TelegramToken       string   // TON_TELEGRAM_BOT_TOKEN; empty = bot off
 	TelegramAdminPhones []string // TON_TELEGRAM_ADMIN_PHONES (comma-separated)
 	TelegramChatID      int64    // TON_TELEGRAM_CHAT_ID (optional pin)
+	// AppURL is the public web app origin used by public Telegram menu buttons
+	// (TON_APP_URL). Must be https for web_app buttons.
+	AppURL string
 }
 
 // TelegramEnabled reports whether the admin bot should run.
@@ -166,6 +169,7 @@ func Load() *Config {
 	c.TelegramToken = os.Getenv("TON_TELEGRAM_BOT_TOKEN")
 	c.TelegramAdminPhones = splitTrim(os.Getenv("TON_TELEGRAM_ADMIN_PHONES"))
 	c.TelegramChatID = int64Def(os.Getenv("TON_TELEGRAM_CHAT_ID"), 0)
+	c.AppURL = getenv("TON_APP_URL", "https://tonpayment.net")
 	return c
 }
 

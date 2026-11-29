@@ -158,15 +158,22 @@ func (c *client) send(ctx context.Context, chatID int64, threadID int64, html st
 // sendDM posts an HTML message to a private chat, attaching the share-phone
 // reply keyboard when requestContact is true (removing it otherwise so a stale
 // button never lingers).
-func (c *client) sendDM(ctx context.Context, chatID int64, html string, requestContact bool) error {
+func (c *client) sendDM(ctx context.Context, chatID int64, html string, requestContact bool, appURL string) error {
 	var markup any
-	if requestContact {
+	switch {
+	case requestContact:
 		markup = map[string]any{
 			"keyboard":          [][]map[string]any{{{"text": "Share my phone number", "request_contact": true}}},
 			"resize_keyboard":   true,
 			"one_time_keyboard": true,
 		}
-	} else {
+	case appURL != "":
+		// Public menu: Mini App buttons (web_app requires https, enforced in New).
+		markup = map[string]any{"inline_keyboard": [][]map[string]any{
+			{{"text": "🚀 Open TONpayment", "web_app": map[string]any{"url": appURL}}},
+			{{"text": "📊 Dashboard", "web_app": map[string]any{"url": appURL + "/dashboard"}}},
+		}}
+	default:
 		markup = map[string]any{"remove_keyboard": true}
 	}
 	return c.call(ctx, "sendMessage", map[string]any{

@@ -42,6 +42,8 @@ services:
       TON_TELEGRAM_BOT_TOKEN: ${TON_TELEGRAM_BOT_TOKEN:-}
       TON_TELEGRAM_ADMIN_PHONES: ${TON_TELEGRAM_ADMIN_PHONES:-}
       TON_TELEGRAM_CHAT_ID: ${TON_TELEGRAM_CHAT_ID:-}
+      # Public web origin used by the bot's in-app menu buttons.
+      TON_APP_URL: ${TON_APP_URL:-https://tonpayment.net}
       # Behind Caddy: trust X-Forwarded-For for rate-limit client-IP keying.
       # Trust exactly one reverse proxy (host nginx): it overwrites X-Real-IP and
       # appends the real peer to X-Forwarded-For. Never enable this on a directly
