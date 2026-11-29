@@ -127,6 +127,18 @@ memo, amountNano, status, txHash, metadata, timestamps) signed with
 `X-Signature: sha256=<hex HMAC-SHA256(secret, body)>` — they do not include the
 derived `deeplink`/`qr` fields returned by the API.
 
+### Telegram
+
+The engine runs one Telegram bot in long-poll mode (`TON_TELEGRAM_BOT_TOKEN`), which
+serves both audiences: private-chat users get the public app menu (`/start`, `/menu`,
+`/help` → Mini App buttons for "Open app" and "Dashboard"), while operator enrollment
+is explicit (`/enroll`) and continues with the phone + TOTP flow; group commands stay
+admin-only. `TON_APP_URL` sets the menu origin. One Telegram bot can have only one
+update consumer, so do **not** also set a webhook on this token — the engine clears any
+stale webhook at startup. A separate bot token can use the web app's
+`/api/telegram/webhook` route (fails closed unless `TELEGRAM_BOT_TOKEN` and
+`TELEGRAM_WEBHOOK_SECRET` are set).
+
 Production deployment is scripted: `scripts/deploy-prod.sh <version> engine|web|all`
 takes a database backup, tags the running images for rollback, rebuilds, waits
 for `/readyz` and smoke-tests `/version`, while `scripts/rollback-prod.sh <tag>`
