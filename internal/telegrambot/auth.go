@@ -192,8 +192,13 @@ func (a *authService) HandleDM(ctx context.Context, fromID int64, text string, c
 		return dmReply{text: replyNotAuthorized}
 	}
 
-	// Enrolled admin: confirm status + command help. No secret, ever.
+	// Enrolled admin: /start and /menu still open the public app card (the bot is a
+	// product surface for everyone); /admin or any other text returns the admin help.
 	if found && row.Enrolled {
+		switch publicCommand(text) {
+		case "/start", "/menu":
+			return dmReply{text: replyPublicMenu + "\n\n<i>Operator:</i> send /admin for admin commands.", menu: true}
+		}
 		return dmReply{text: replyAdminHelp}
 	}
 

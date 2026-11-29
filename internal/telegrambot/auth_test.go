@@ -279,3 +279,30 @@ func TestPublicDMOffersAppMenu(t *testing.T) {
 		t.Fatalf("/enroll: %+v", r)
 	}
 }
+
+// TestAdminStartStillOpensPublicMenu: the enrolled operator sees the public app card
+// on /start (the bot is a product surface) and the admin help on /admin.
+func TestAdminStartStillOpensPublicMenu(t *testing.T) {
+	st := newFakeAuthStore()
+	a := newTestAuth(t, st)
+	ctx := context.Background()
+	const uid = 77
+	// Enroll the operator.
+	a.HandleDM(ctx, uid, "", "+989154869715", uid)
+	a.HandleDM(ctx, uid, currentCode(t, a, st, uid), "", 0)
+	if !a.IsEnrolledAdmin(ctx, uid) {
+		t.Fatal("setup: not enrolled")
+	}
+	r := a.HandleDM(ctx, uid, "/start", "", 0)
+	if !r.menu || !strings.Contains(r.text, "TONpayment") || !strings.Contains(r.text, "/admin") {
+		t.Fatalf("/start for admin: %+v", r)
+	}
+	r = a.HandleDM(ctx, uid, "/admin", "", 0)
+	if r.menu || r.text != replyAdminHelp {
+		t.Fatalf("/admin: %+v", r)
+	}
+	r = a.HandleDM(ctx, uid, "hello", "", 0)
+	if r.text != replyAdminHelp {
+		t.Fatalf("plain text for admin: %+v", r)
+	}
+}
